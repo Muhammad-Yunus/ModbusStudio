@@ -124,3 +124,32 @@ export interface ModbusConnectResponse {
   error?: string;
   hint?: string;
 }
+
+export interface AppSettings {
+  defaultHost: string;
+  defaultPort: number;
+  defaultUnitId: number;
+  connectionTimeoutMs: number;
+  defaultPollIntervalMs: number;
+  maxReadRetries: number;
+  retryDelayMs: number;
+  idleCloseSec: number;
+  defaultScanFc: 1 | 2 | 3 | 4;
+  defaultScanQty: number;
+  defaultByteOrder: ByteOrder;
+}
+
+export const DEFAULT_APP_SETTINGS: AppSettings = {
+  defaultHost: '192.168.127.254',
+  defaultPort: 502,
+  defaultUnitId: 1,
+  connectionTimeoutMs: 2500,
+  defaultPollIntervalMs: 1000,
+  maxReadRetries: 1,
+  retryDelayMs: 150,
+  idleCloseSec: 60,
+  defaultScanFc: 3,
+  defaultScanQty: 10,
+  defaultByteOrder: 'AB CD',
+};
+

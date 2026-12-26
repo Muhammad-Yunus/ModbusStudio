@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Plus, PlugZap, RefreshCw, Unplug } from 'lucide-react';
-import type {
-  ByteOrder,
-  ConnectionProfile,
-  DataFormat,
-  ModbusConnectResponse,
-  ModbusReadResponse,
-  ModbusWriteResponse,
-  PacketLogEntry,
-  RegisterItem,
-  RegisterTable,
+import {
+  DEFAULT_APP_SETTINGS,
+  type AppSettings,
+  type ByteOrder,
+  type ConnectionProfile,
+  type DataFormat,
+  type ModbusConnectResponse,
+  type ModbusReadResponse,
+  type ModbusWriteResponse,
+  type PacketLogEntry,
+  type RegisterItem,
+  type RegisterTable,
 } from './lib/modbusTypes';
 import {
   DEFAULT_SAVED_PROFILES,
@@ -27,13 +29,89 @@ import { LandingView } from './components/LandingView';
 import { RegisterListPanel, type FilterTab } from './components/RegisterListPanel';
 import { RegisterInspectorPanel, type InspectorTab } from './components/RegisterInspectorPanel';
 import { AddRegisterModal, TargetConfigModal } from './components/Modals';
+import { DiscoveryModal } from './components/DiscoveryModal';
+import { SettingsModal } from './components/SettingsModal';
 import { Toast, type ToastMessage } from './components/Toast';
 
 const STORAGE_KEYS = {
   dark: 'modbus_studio_dark',
   profiles: 'modbus_studio_profiles',
   maps: 'modbus_studio_maps_v1',
+  settings: 'modbus_studio_settings_v1',
 };
+
+const VALID_BYTE_ORDERS: ByteOrder[] = ['AB CD', 'CD AB', 'BA DC', 'DC BA'];
+const VALID_SCAN_FCS: Array<1 | 2 | 3 | 4> = [1, 2, 3, 4];
+
+function clampInt(val: unknown, fallback: number, min: number, max: number): number {
+  const num = Number(val);
+  if (!Number.isFinite(num) || !Number.isInteger(num)) return fallback;
+  return Math.min(max, Math.max(min, num));
+}
+
+function loadAppSettings(): AppSettings {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.settings);
+    if (!raw) return DEFAULT_APP_SETTINGS;
+    const p = JSON.parse(raw) as Partial<AppSettings>;
+    const defaultHost =
+      typeof p.defaultHost === 'string' && p.defaultHost.trim().length > 0
+        ? p.defaultHost.trim()
+        : DEFAULT_APP_SETTINGS.defaultHost;
+    const defaultByteOrder = VALID_BYTE_ORDERS.includes(p.defaultByteOrder as ByteOrder)
+      ? (p.defaultByteOrder as ByteOrder)
+      : DEFAULT_APP_SETTINGS.defaultByteOrder;
+    const defaultScanFc = VALID_SCAN_FCS.includes(p.defaultScanFc as 1 | 2 | 3 | 4)
+      ? (p.defaultScanFc as 1 | 2 | 3 | 4)
+      : DEFAULT_APP_SETTINGS.defaultScanFc;
+
+    return {
+      defaultHost,
+      defaultPort: clampInt(p.defaultPort, DEFAULT_APP_SETTINGS.defaultPort, 1, 65535),
+      defaultUnitId: clampInt(p.defaultUnitId, DEFAULT_APP_SETTINGS.defaultUnitId, 0, 247),
+      connectionTimeoutMs: clampInt(
+        p.connectionTimeoutMs,
+        DEFAULT_APP_SETTINGS.connectionTimeoutMs,
+        300,
+        10000
+      ),
+      defaultPollIntervalMs: clampInt(
+        p.defaultPollIntervalMs,
+        DEFAULT_APP_SETTINGS.defaultPollIntervalMs,
+        250,
+        10000
+      ),
+      maxReadRetries: clampInt(
+        p.maxReadRetries,
+        DEFAULT_APP_SETTINGS.maxReadRetries,
+        0,
+        5
+      ),
+      retryDelayMs: clampInt(
+        p.retryDelayMs,
+        DEFAULT_APP_SETTINGS.retryDelayMs,
+        0,
+        3000
+      ),
+      idleCloseSec: clampInt(
+        p.idleCloseSec,
+        DEFAULT_APP_SETTINGS.idleCloseSec,
+        10,
+        600
+      ),
+      defaultScanFc,
+      defaultScanQty: clampInt(
+        p.defaultScanQty,
+        DEFAULT_APP_SETTINGS.defaultScanQty,
+        1,
+        125
+      ),
+      defaultByteOrder,
+    };
+  } catch {
+    return DEFAULT_APP_SETTINGS;
+  }
+}
 
 interface ReadChunk {
   table: RegisterTable;
@@ -160,6 +238,7 @@ function loadSavedProfiles(): ConnectionProfile[] {
 export default function App() {
   const [view, setView] = useState<'landing' | 'workspace'>('landing');
   const [darkMode, setDarkMode] = useState<boolean>(loadInitialDark);
+  const [appSettings, setAppSettings] = useState<AppSettings>(loadAppSettings);
   const [savedProfiles, setSavedProfiles] = useState<ConnectionProfile[]>(loadSavedProfiles);
   const [activeProfile, setActiveProfile] = useState<ConnectionProfile>(DEMO_PROFILE);
   const [connected, setConnected] = useState(false);
@@ -172,12 +251,12 @@ export default function App() {
   const [listTab, setListTab] = useState<FilterTab>('all');
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('inspect');
   const [searchQuery, setSearchQuery] = useState('');
-  const [byteOrder, setByteOrder] = useState<ByteOrder>('AB CD');
+  const [byteOrder, setByteOrder] = useState<ByteOrder>(() => loadAppSettings().defaultByteOrder);
 
   // QModMaster scan controls
-  const [scanFc, setScanFc] = useState<1 | 2 | 3 | 4>(3);
+  const [scanFc, setScanFc] = useState<1 | 2 | 3 | 4>(() => loadAppSettings().defaultScanFc);
   const [scanAddress, setScanAddress] = useState(0);
-  const [scanQuantity, setScanQuantity] = useState(10);
+  const [scanQuantity, setScanQuantity] = useState<number>(() => loadAppSettings().defaultScanQty);
   const [isPolling, setIsPolling] = useState(false);
   const [isReading, setIsReading] = useState(false);
   const [pollCount, setPollCount] = useState(0);
@@ -186,7 +265,9 @@ export default function App() {
 
   const [packetLog, setPacketLog] = useState<PacketLogEntry[]>([]);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [appSettingsOpen, setAppSettingsOpen] = useState(false);
   const [addRegOpen, setAddRegOpen] = useState(false);
+  const [discoverOpen, setDiscoverOpen] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const toastTimer = useRef<number | null>(null);
   const pollBusyRef = useRef(false);
@@ -217,6 +298,14 @@ export default function App() {
     }
   }, [savedProfiles]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.settings, JSON.stringify(appSettings));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [appSettings]);
+
   const showToast = useCallback((text: string, tone: 'success' | 'error' = 'success') => {
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
     setToast({ id: Date.now(), text, tone });
@@ -235,13 +324,28 @@ export default function App() {
 
   const upsertProfile = useCallback((profile: ConnectionProfile) => {
     setSavedProfiles((prev) => {
-      const idx = prev.findIndex((p) => p.id === profile.id);
-      if (idx >= 0) {
+      const idxById = prev.findIndex((p) => p.id === profile.id);
+      if (idxById >= 0) {
         const copy = [...prev];
-        copy[idx] = profile;
+        copy[idxById] = profile;
         return copy;
       }
-      return [profile, ...prev].slice(0, 12);
+      const idxByAddr =
+        profile.mode === 'tcp'
+          ? prev.findIndex(
+              (p) =>
+                p.mode === 'tcp' &&
+                p.host === profile.host &&
+                p.port === profile.port &&
+                p.unitId === profile.unitId
+            )
+          : -1;
+      if (idxByAddr >= 0) {
+        const copy = [...prev];
+        copy[idxByAddr] = { ...prev[idxByAddr], ...profile, id: prev[idxByAddr].id };
+        return copy;
+      }
+      return [profile, ...prev].slice(0, 30);
     });
   }, []);
 
@@ -270,6 +374,9 @@ export default function App() {
             port: profile.port,
             unitId: profile.unitId,
             timeoutMs: profile.timeoutMs,
+            maxRetries: appSettings.maxReadRetries,
+            retryDelayMs: appSettings.retryDelayMs,
+            idleCloseMs: appSettings.idleCloseSec * 1000,
             fc,
             address,
             quantity,
@@ -383,7 +490,7 @@ export default function App() {
         return false;
       }
     },
-    [appendLog, showToast]
+    [appendLog, appSettings.idleCloseSec, appSettings.maxReadRetries, appSettings.retryDelayMs, showToast]
   );
 
   const pollAllTables = useCallback(
@@ -422,6 +529,7 @@ export default function App() {
             port: profile.port,
             unitId: profile.unitId,
             timeoutMs: profile.timeoutMs,
+            idleCloseMs: appSettings.idleCloseSec * 1000,
           }),
         });
         const data = (await res.json()) as ModbusConnectResponse;
@@ -480,7 +588,7 @@ export default function App() {
         setConnecting(false);
       }
     },
-    [performReadBatch, pollAllTables, scanAddress, scanFc, scanQuantity, showToast, upsertProfile]
+    [appSettings.idleCloseSec, performReadBatch, pollAllTables, scanAddress, scanFc, scanQuantity, showToast, upsertProfile]
   );
 
   // Auto Poll timer
@@ -497,17 +605,21 @@ export default function App() {
   }, [activeProfile, connected, isPolling, performReadBatch, pollAllTables, scanAddress, scanFc, scanQuantity, view]);
 
   const handleConnectFromLanding = (host: string, port: number, unitId: number, name?: string) => {
-    const isDemo = host.toLowerCase().startsWith('demo://');
-    const id = isDemo ? DEMO_PROFILE.id : `tcp-${host}-${port}-${unitId}`;
-    const existing = savedProfiles.find((p) => p.id === id);
+    const cleanHost = host.trim();
+    const isDemo = cleanHost.toLowerCase().startsWith('demo://');
+    const existing = isDemo
+      ? DEMO_PROFILE
+      : savedProfiles.find(
+          (p) => p.mode === 'tcp' && p.host === cleanHost && p.port === port && p.unitId === unitId
+        );
     const profile: ConnectionProfile = {
-      id,
-      name: name || existing?.name || (isDemo ? DEMO_PROFILE.name : `Modbus ${host}`),
-      host,
+      id: existing?.id ?? (isDemo ? DEMO_PROFILE.id : `profile-${Date.now()}`),
+      name: name || existing?.name || (isDemo ? DEMO_PROFILE.name : `Modbus ${cleanHost}`),
+      host: cleanHost,
       port,
       unitId,
-      timeoutMs: existing?.timeoutMs ?? 2500,
-      pollIntervalMs: existing?.pollIntervalMs ?? 1000,
+      timeoutMs: existing?.timeoutMs ?? appSettings.connectionTimeoutMs,
+      pollIntervalMs: existing?.pollIntervalMs ?? appSettings.defaultPollIntervalMs,
       mode: isDemo ? 'demo' : 'tcp',
       notes: existing?.notes,
     };
@@ -570,6 +682,7 @@ export default function App() {
           port: activeProfile.port,
           unitId: activeProfile.unitId,
           timeoutMs: activeProfile.timeoutMs,
+          idleCloseMs: appSettings.idleCloseSec * 1000,
           fc,
           address: item.address,
           values: words,
@@ -666,6 +779,7 @@ export default function App() {
           port: activeProfile.port,
           unitId: activeProfile.unitId,
           timeoutMs: activeProfile.timeoutMs,
+          idleCloseMs: appSettings.idleCloseSec * 1000,
           fc: 5,
           address: item.address,
           value: on ? 1 : 0,
@@ -867,19 +981,29 @@ export default function App() {
           setView('workspace');
           setInspectorTab('export');
         }}
+        onOpenSettings={() => setAppSettingsOpen(true)}
       />
 
       {view === 'landing' ? (
         <LandingView
+          appSettings={appSettings}
           savedProfiles={savedProfiles}
           connecting={connecting}
           connectionError={connectionError}
           connectionHint={connectionHint}
           onConnectTarget={handleConnectFromLanding}
+          onConnectProfile={(profile) => {
+            void connectProfile(profile, true);
+          }}
+          onSaveProfile={(profile, isEdit) => {
+            upsertProfile(profile);
+            showToast(isEdit ? `Updated profile "${profile.name}"` : `Saved profile "${profile.name}"`);
+          }}
           onLaunchDemo={handleLaunchDemo}
           onDeleteProfile={(id) => {
+            const target = savedProfiles.find((p) => p.id === id);
             setSavedProfiles((prev) => prev.filter((p) => p.id !== id));
-            showToast('Saved profile removed');
+            showToast(target ? `Deleted profile "${target.name}"` : 'Saved profile removed');
           }}
         />
       ) : (
@@ -988,6 +1112,7 @@ export default function App() {
                 }}
                 onQuickCoilToggle={(item) => void handleForceCoil(item, !item.rawValue)}
                 onOpenSettings={() => setSettingsOpen(true)}
+                onOpenDiscover={() => setDiscoverOpen(true)}
                 onScanFcChange={setScanFc}
                 onScanAddressChange={setScanAddress}
                 onScanQuantityChange={setScanQuantity}
@@ -1042,6 +1167,12 @@ export default function App() {
         profile={activeProfile}
         connecting={connecting}
         onClose={() => setSettingsOpen(false)}
+        onSaveOnly={(next) => {
+          setSettingsOpen(false);
+          setActiveProfile(next);
+          upsertProfile(next);
+          showToast(`Saved profile "${next.name}"`);
+        }}
         onSaveAndConnect={(next) => {
           setSettingsOpen(false);
           void connectProfile(next, false);
@@ -1050,12 +1181,52 @@ export default function App() {
 
       <AddRegisterModal
         open={addRegOpen}
+        existingRegisters={registers}
+        activeProfile={activeProfile}
         onClose={() => setAddRegOpen(false)}
         onAdd={(reg) => {
-          setRegisters((prev) => [reg, ...prev]);
+          setRegisters((prev) => {
+            if (prev.some((r) => r.table === reg.table && r.address === reg.address)) {
+              return prev;
+            }
+            return [reg, ...prev];
+          });
           setSelectedId(reg.id);
           setInspectorTab('inspect');
           showToast(`Added ${reg.name} (${formatModbusAddress(reg.table, reg.address)})`);
+        }}
+      />
+
+      <DiscoveryModal
+        open={discoverOpen}
+        profile={activeProfile}
+        existingRegisters={registers}
+        onClose={() => setDiscoverOpen(false)}
+        onAddRegisters={(newRegs) => {
+          setRegisters((prev) => {
+            const existingKeys = new Set(prev.map((r) => `${r.table}:${r.address}`));
+            const unique = newRegs.filter((r) => !existingKeys.has(`${r.table}:${r.address}`));
+            return unique.length > 0 ? [...prev, ...unique] : prev;
+          });
+          if (newRegs.length > 0) {
+            setSelectedId(newRegs[0].id);
+            setInspectorTab('inspect');
+            showToast(`Added ${newRegs.length} discovered register${newRegs.length > 1 ? 's' : ''}`);
+          }
+        }}
+      />
+
+      <SettingsModal
+        open={appSettingsOpen}
+        settings={appSettings}
+        onClose={() => setAppSettingsOpen(false)}
+        onSave={(next) => {
+          setAppSettings(next);
+          setByteOrder(next.defaultByteOrder);
+          setScanFc(next.defaultScanFc);
+          setScanQuantity(next.defaultScanQty);
+          setAppSettingsOpen(false);
+          showToast('Global settings saved');
         }}
       />
 

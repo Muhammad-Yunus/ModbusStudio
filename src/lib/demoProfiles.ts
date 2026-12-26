@@ -12,42 +12,7 @@ export const DEMO_PROFILE: ConnectionProfile = {
   notes: 'Simulated Moxa MGate MB3180 gateway for demonstration only.',
 };
 
-export const DEFAULT_SAVED_PROFILES: ConnectionProfile[] = [
-  DEMO_PROFILE,
-  {
-    id: 'moxa-mb3180-lan',
-    name: 'Moxa MB3180 Gateway (LAN)',
-    host: '192.168.127.254',
-    port: 502,
-    unitId: 1,
-    timeoutMs: 3000,
-    pollIntervalMs: 1000,
-    mode: 'tcp',
-    notes: 'Default Moxa MGate Ethernet-to-Serial IP.',
-  },
-  {
-    id: 'siemens-s7-1200',
-    name: 'Siemens S7-1200 PLC',
-    host: '192.168.1.10',
-    port: 502,
-    unitId: 1,
-    timeoutMs: 3000,
-    pollIntervalMs: 500,
-    mode: 'tcp',
-    notes: 'MB_SERVER block mapped to DB1 holding registers starting at 40001.',
-  },
-  {
-    id: 'schneider-m241',
-    name: 'Schneider M241 Controller',
-    host: '10.0.10.25',
-    port: 502,
-    unitId: 2,
-    timeoutMs: 2500,
-    pollIntervalMs: 1000,
-    mode: 'tcp',
-    notes: 'Plant utility skid Modbus TCP slave with unit ID 2.',
-  },
-];
+export const DEFAULT_SAVED_PROFILES: ConnectionProfile[] = [DEMO_PROFILE];
 
 function makeDemoSamples(values: number[], now: number, wordHighs?: number[]): RegisterSample[] {
   return values.map((raw, i) => ({

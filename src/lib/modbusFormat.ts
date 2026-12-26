@@ -360,3 +360,118 @@ export function safeCsvCell(value: string | number | undefined): string {
   }
   return `"${escaped}"`;
 }
+
+// ---------- Strict Target & Register Input Validation ----------
+
+const STRICT_IPV4_REGEX =
+  /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+const HOSTNAME_REGEX =
+  /^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$/;
+
+export function isValidHostOrIp(raw: string, allowDemo = true): boolean {
+  const host = raw.trim();
+  if (!host) return false;
+  if (allowDemo && host.toLowerCase() === 'demo://moxa-mb3180') return true;
+  if (host.toLowerCase() === 'localhost') return true;
+  // Reject dotted numeric strings that fail IPv4 octet checks (e.g. 192.168.1.999 or 10.0.1)
+  if (/^[\d.]+$/.test(host)) {
+    return STRICT_IPV4_REGEX.test(host);
+  }
+  return STRICT_IPV4_REGEX.test(host) || HOSTNAME_REGEX.test(host);
+}
+
+export function validateStrictInt(raw: string, min: number, max: number, label: string): {
+  ok: true;
+  value: number;
+} | {
+  ok: false;
+  error: string;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, error: `${label} is required.` };
+  if (!/^-?\d+$/.test(trimmed)) return { ok: false, error: `${label} must be a whole number.` };
+  const num = Number(trimmed);
+  if (!Number.isInteger(num) || num < min || num > max) {
+    return { ok: false, error: `${label} must be between ${min} and ${max}.` };
+  }
+  return { ok: true, value: num };
+}
+
+export interface TargetFieldErrors {
+  host?: string;
+  port?: string;
+  unitId?: string;
+  timeoutMs?: string;
+  pollIntervalMs?: string;
+}
+
+export function validateTargetFields(input: {
+  host: string;
+  port: string;
+  unitId: string;
+  timeoutMs?: string;
+  pollIntervalMs?: string;
+  allowDemo?: boolean;
+}): {
+  ok: boolean;
+  errors: TargetFieldErrors;
+  value?: {
+    host: string;
+    port: number;
+    unitId: number;
+    timeoutMs: number;
+    pollIntervalMs: number;
+    isDemo: boolean;
+  };
+} {
+  const errors: TargetFieldErrors = {};
+  const host = input.host.trim();
+  const allowDemo = input.allowDemo ?? true;
+  const isDemo = allowDemo && host.toLowerCase().startsWith('demo://');
+
+  if (!host) {
+    errors.host = 'Host / IP address is required.';
+  } else if (isDemo && host.toLowerCase() !== 'demo://moxa-mb3180') {
+    errors.host = 'Use demo://moxa-mb3180 for the simulated gateway.';
+  } else if (!isValidHostOrIp(host, allowDemo)) {
+    errors.host = 'Enter a valid IPv4 address (e.g. 192.168.127.254) or hostname.';
+  }
+
+  const portRes = validateStrictInt(input.port, 1, 65535, 'Port');
+  if (!portRes.ok) errors.port = portRes.error;
+
+  const unitRes = validateStrictInt(input.unitId, 0, 247, 'Unit ID');
+  if (!unitRes.ok) errors.unitId = unitRes.error;
+
+  let timeoutMs = 2500;
+  if (input.timeoutMs !== undefined) {
+    const tRes = validateStrictInt(input.timeoutMs, 300, 8000, 'Timeout');
+    if (!tRes.ok) errors.timeoutMs = tRes.error;
+    else timeoutMs = tRes.value;
+  }
+
+  let pollIntervalMs = 1000;
+  if (input.pollIntervalMs !== undefined) {
+    const pRes = validateStrictInt(input.pollIntervalMs, 250, 10000, 'Poll interval');
+    if (!pRes.ok) errors.pollIntervalMs = pRes.error;
+    else pollIntervalMs = pRes.value;
+  }
+
+  if (Object.keys(errors).length > 0 || !portRes.ok || !unitRes.ok) {
+    return { ok: false, errors };
+  }
+
+  return {
+    ok: true,
+    errors,
+    value: {
+      host,
+      port: portRes.value,
+      unitId: unitRes.value,
+      timeoutMs,
+      pollIntervalMs,
+      isDemo,
+    },
+  };
+}
+

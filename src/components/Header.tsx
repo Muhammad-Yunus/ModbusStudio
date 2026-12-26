@@ -2,6 +2,7 @@ import {
   Moon,
   Plus,
   PlugZap,
+  Settings,
   Sparkles,
   Sun,
   Terminal,
@@ -19,6 +20,7 @@ interface HeaderProps {
   onAddRegister?: () => void;
   onToggleConnection?: () => void;
   onOpenPacketLog?: () => void;
+  onOpenSettings: () => void;
 }
 
 export function Header({
@@ -32,6 +34,7 @@ export function Header({
   onAddRegister,
   onToggleConnection,
   onOpenPacketLog,
+  onOpenSettings,
 }: HeaderProps) {
   return (
     <header className="sticky top-0 z-40 w-full bg-[var(--ms-card)] border-b-2 border-[var(--ms-ink)]">
@@ -112,6 +115,16 @@ export function Header({
               <span>Demo PLC</span>
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            title="Global Settings (Timeout, Retries, Defaults)"
+            aria-label="Open Settings"
+            className="ms-btn ms-btn-surface w-9 h-9 inline-flex items-center justify-center shrink-0 cursor-pointer"
+          >
+            <Settings className="w-4 h-4" />
+          </button>
         </div>
       </div>
     </header>

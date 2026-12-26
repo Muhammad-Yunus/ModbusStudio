@@ -4,7 +4,13 @@ import crypto from 'crypto';
 import net from 'net';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { GoogleGenAI } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
+
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+});
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -206,6 +212,14 @@ class ModbusTcpClient {
     return id;
   }
 
+  private idleCloseMs = IDLE_CLOSE_MS;
+
+  setIdleCloseMs(ms: number) {
+    if (Number.isFinite(ms) && ms >= 10_000 && ms <= 600_000) {
+      this.idleCloseMs = Math.round(ms);
+    }
+  }
+
   private scheduleIdleClose() {
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = setTimeout(() => {
@@ -214,11 +228,11 @@ class ModbusTcpClient {
           level: 'INFO',
           event: 'tcp.idle_close',
           target: this.key,
-          message: 'Closed idle Modbus TCP socket cleanly',
+          message: `Closed idle Modbus TCP socket cleanly (${Math.round(this.idleCloseMs / 1000)}s idle)`,
         });
         this.close();
       }
-    }, IDLE_CLOSE_MS);
+    }, this.idleCloseMs);
     this.idleTimer.unref();
   }
 
@@ -404,10 +418,14 @@ class ModbusTcpClient {
     pdu: Buffer,
     timeoutMs: number,
     requestId: string,
-    retryable: boolean
+    retryable: boolean,
+    maxRetries = 1,
+    retryDelayMs = 150
   ): Promise<{ txFrame: Buffer; rxFrame: Buffer; latencyMs: number; attempts: number }> {
     return this.runSerialized(async () => {
-      const maxAttempts = retryable ? 2 : 1;
+      const safeRetries = retryable ? Math.min(5, Math.max(0, Math.round(maxRetries))) : 0;
+      const safeDelay = Math.min(3000, Math.max(0, Math.round(retryDelayMs)));
+      const maxAttempts = 1 + safeRetries;
       let lastErr: Error | null = null;
 
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -455,9 +473,12 @@ class ModbusTcpClient {
               target: this.key,
               unitId,
               attempt,
-              message: `Transient read error (${lastErr.message}); reconnecting and retrying once`,
+              message: `Transient read error (${lastErr.message}); retrying (${attempt}/${safeRetries}) after ${safeDelay}ms`,
             });
             this.close();
+            if (safeDelay > 0) {
+              await new Promise((r) => setTimeout(r, safeDelay));
+            }
           }
         }
       }
@@ -862,6 +883,9 @@ app.post('/api/modbus/connect', async (req: Request, res: Response) => {
 
   try {
     const client = getClient(target.host, target.port);
+    if (req.body?.idleCloseMs !== undefined) {
+      client.setIdleCloseMs(Number(req.body.idleCloseMs));
+    }
     const latencyMs = await client.ensureConnected(target.timeoutMs, requestId);
     res.json({
       ok: true,
@@ -977,13 +1001,23 @@ app.post('/api/modbus/read', async (req: Request, res: Response) => {
     pdu.writeUInt16BE(address, 1);
     pdu.writeUInt16BE(quantity, 3);
 
+    const rawRetries = Number(req.body?.maxRetries);
+    const maxRetries = Number.isFinite(rawRetries) ? Math.min(5, Math.max(0, Math.round(rawRetries))) : 1;
+    const rawRetryDelay = Number(req.body?.retryDelayMs);
+    const retryDelayMs = Number.isFinite(rawRetryDelay) ? Math.min(3000, Math.max(0, Math.round(rawRetryDelay))) : 150;
+
     const client = getClient(target.host, target.port);
+    if (req.body?.idleCloseMs !== undefined) {
+      client.setIdleCloseMs(Number(req.body.idleCloseMs));
+    }
     const { txFrame, rxFrame, latencyMs, attempts } = await client.execute(
       target.unitId,
       pdu,
       target.timeoutMs,
       requestId,
-      true
+      true,
+      maxRetries,
+      retryDelayMs
     );
     const parsed = parseReadResponse(fc, quantity, rxFrame);
     const txHex = toHex(txFrame);
@@ -1169,13 +1203,18 @@ app.post('/api/modbus/write', async (req: Request, res: Response) => {
     }
 
     const client = getClient(target.host, target.port);
+    if (req.body?.idleCloseMs !== undefined) {
+      client.setIdleCloseMs(Number(req.body.idleCloseMs));
+    }
     // retryable=false: NEVER silently retry non-idempotent PLC writes
     const { txFrame, rxFrame, latencyMs } = await client.execute(
       target.unitId,
       pdu,
       target.timeoutMs,
       requestId,
-      false
+      false,
+      0,
+      0
     );
     const verified = parseWriteResponse(fc, address, values, rxFrame);
     const txHex = toHex(txFrame);
@@ -1271,6 +1310,238 @@ app.post('/api/modbus/demo/reset', (_req: Request, res: Response) => {
     message: 'Reset Demo PLC registers to initial state',
   });
   res.json({ ok: true });
+});
+
+// ---------- AI Datasheet Register Map Lookup ----------
+const VALID_TABLES = new Set(['holding', 'input', 'coil', 'discrete']);
+const VALID_FORMATS = new Set(['UINT16', 'INT16', 'FLOAT32', 'UINT32', 'HEX', 'BIN']);
+
+function isSafeHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function parseJsonPayload(rawText: string): { summary?: string; registers?: unknown[] } | null {
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    return JSON.parse(unfenced) as { summary?: string; registers?: unknown[] };
+  } catch {
+    const firstBrace = unfenced.indexOf('{');
+    const lastBrace = unfenced.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      try {
+        return JSON.parse(unfenced.slice(firstBrace, lastBrace + 1)) as {
+          summary?: string;
+          registers?: unknown[];
+        };
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+app.post('/api/modbus/ai-lookup', async (req: Request, res: Response) => {
+  const requestId = makeRequestId();
+  const rawModelQuery = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+  const rawNotes = typeof req.body?.notes === 'string' ? req.body.notes.trim() : '';
+
+  if (rawModelQuery.length < 2 || rawModelQuery.length > 160) {
+    res.status(400).json({
+      ok: false,
+      requestId,
+      error: 'Enter a device or PLC model name (2–160 characters).',
+    });
+    return;
+  }
+  if (rawNotes.length > 300) {
+    res.status(400).json({
+      ok: false,
+      requestId,
+      error: 'Notes must be 300 characters or fewer.',
+    });
+    return;
+  }
+
+  if (!process.env.GEMINI_API_KEY) {
+    res.status(503).json({
+      ok: false,
+      requestId,
+      error: 'AI datasheet lookup is unavailable because GEMINI_API_KEY is not configured on the server.',
+    });
+    return;
+  }
+
+  const startMs = Date.now();
+  try {
+    const prompt = [
+      `Look up the official Modbus TCP / RTU register map documentation for the industrial device: "${rawModelQuery}".`,
+      rawNotes ? `Focus on: "${rawNotes}".` : '',
+      'Return ONLY verified registers documented in public datasheets/manuals using 0-based protocol offset addresses (e.g. holding register 40001 -> address 0, input register 30001 -> address 0).',
+      'If exact offsets are uncertain or depend on custom PLC user mapping (like Siemens S7 DB blocks), explain that clearly in summary and leave registers empty rather than guessing.',
+      'Return a JSON object with keys:',
+      '- summary: short factual string explaining the device Modbus map and any byte-order/base-offset note.',
+      '- registers: array of up to 20 objects, each with: table ("holding"|"input"|"coil"|"discrete"), address (integer 0-65535), name (short tag), format ("UINT16"|"INT16"|"FLOAT32"|"UINT32"|"HEX"|"BIN"), scale (number, default 1), unit (string, optional), description (string).',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      system_instruction:
+        'You are an industrial automation engineer. Never fabricate Modbus register addresses. Use Google Search results to verify real manuals and return strictly valid JSON matching the requested schema.',
+      input: prompt,
+      tools: [{ type: 'google_search' }],
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            summary: { type: 'string' },
+            registers: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  table: { type: 'string', enum: ['holding', 'input', 'coil', 'discrete'] },
+                  address: { type: 'integer' },
+                  name: { type: 'string' },
+                  format: {
+                    type: 'string',
+                    enum: ['UINT16', 'INT16', 'FLOAT32', 'UINT32', 'HEX', 'BIN'],
+                  },
+                  scale: { type: 'number' },
+                  unit: { type: 'string' },
+                  description: { type: 'string' },
+                },
+                required: ['table', 'address', 'name', 'format'],
+              },
+            },
+          },
+          required: ['summary', 'registers'],
+        },
+      },
+      store: false,
+    });
+
+    const parsed = parseJsonPayload(interaction.output_text ?? '');
+    if (!parsed) {
+      logEvent({
+        level: 'WARN',
+        event: 'ai.lookup.parse_error',
+        requestId,
+        latencyMs: Date.now() - startMs,
+        message: `Unparseable AI lookup output for "${rawModelQuery}"`,
+      });
+      res.status(502).json({
+        ok: false,
+        requestId,
+        error: 'Could not parse structured register data from the lookup response.',
+      });
+      return;
+    }
+
+    const rawList = Array.isArray(parsed.registers) ? parsed.registers : [];
+    const seen = new Set<string>();
+    const registers = rawList
+      .slice(0, 20)
+      .map((item) => {
+        if (!item || typeof item !== 'object') return null;
+        const r = item as Record<string, unknown>;
+        const table = typeof r.table === 'string' && VALID_TABLES.has(r.table) ? r.table : null;
+        const address = Number(r.address);
+        if (!table || !Number.isInteger(address) || address < 0 || address > 65535) return null;
+        const dedupeKey = `${table}:${address}`;
+        if (seen.has(dedupeKey)) return null;
+        seen.add(dedupeKey);
+
+        const rawName = typeof r.name === 'string' ? r.name.trim().slice(0, 64) : '';
+        const rawFormat =
+          typeof r.format === 'string' && VALID_FORMATS.has(r.format) ? r.format : 'UINT16';
+        const isBit = table === 'coil' || table === 'discrete';
+        const rawScale = Number(r.scale);
+        const scale = !isBit && Number.isFinite(rawScale) && rawScale !== 0 ? rawScale : 1;
+        const unit = !isBit && typeof r.unit === 'string' ? r.unit.trim().slice(0, 20) : undefined;
+        const description =
+          typeof r.description === 'string' ? r.description.trim().slice(0, 200) : '';
+
+        return {
+          table,
+          address,
+          name: rawName || `${table.toUpperCase()}_${address}`,
+          format: isBit ? 'BIN' : rawFormat,
+          scale,
+          unit: unit || undefined,
+          description,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    // Extract grounded web citation sources safely
+    const sourcesByUrl = new Map<string, { url: string; title: string }>();
+    for (const step of interaction.steps ?? []) {
+      if (step.type === 'model_output') {
+        for (const block of step.content ?? []) {
+          if (block.type === 'text') {
+            for (const ann of block.annotations ?? []) {
+              if (ann.type === 'url_citation' && ann.url && isSafeHttpUrl(ann.url)) {
+                sourcesByUrl.set(ann.url, {
+                  url: ann.url,
+                  title: (ann.title || ann.url).slice(0, 100),
+                });
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const latencyMs = Date.now() - startMs;
+    logEvent({
+      level: 'INFO',
+      event: 'ai.lookup.ok',
+      requestId,
+      latencyMs,
+      message: `Found ${registers.length} datasheet registers for "${rawModelQuery}"`,
+    });
+
+    res.json({
+      ok: true,
+      requestId,
+      latencyMs,
+      query: rawModelQuery,
+      summary: typeof parsed.summary === 'string' ? parsed.summary.trim().slice(0, 800) : '',
+      registers,
+      sources: Array.from(sourcesByUrl.values()).slice(0, 8),
+    });
+  } catch (err) {
+    const latencyMs = Date.now() - startMs;
+    const message = err instanceof Error ? err.message : 'AI datasheet lookup failed.';
+    logEvent({
+      level: 'ERROR',
+      event: 'ai.lookup.error',
+      requestId,
+      latencyMs,
+      message,
+    });
+    res.status(502).json({
+      ok: false,
+      requestId,
+      latencyMs,
+      error: message,
+    });
+  }
 });
 
 // Graceful shutdown releases all active PLC sockets

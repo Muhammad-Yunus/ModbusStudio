@@ -1,5 +1,6 @@
 import {
   Play,
+  Radar,
   RefreshCw,
   Search,
   Settings2,
@@ -40,6 +41,7 @@ interface RegisterListPanelProps {
   onDeleteRegister: (id: string) => void;
   onQuickCoilToggle: (item: RegisterItem) => void;
   onOpenSettings: () => void;
+  onOpenDiscover: () => void;
   onScanFcChange: (fc: 1 | 2 | 3 | 4) => void;
   onScanAddressChange: (addr: number) => void;
   onScanQuantityChange: (qty: number) => void;
@@ -78,6 +80,7 @@ export function RegisterListPanel({
   onDeleteRegister,
   onQuickCoilToggle,
   onOpenSettings,
+  onOpenDiscover,
   onScanFcChange,
   onScanAddressChange,
   onScanQuantityChange,
@@ -139,14 +142,24 @@ export function RegisterListPanel({
           })}
         </div>
 
-        <button
-          type="button"
-          onClick={onOpenSettings}
-          className="ms-btn ms-btn-surface h-8 inline-flex items-center gap-1.5 px-2.5 text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <Settings2 className="w-3.5 h-3.5" />
-          <span>Target</span>
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenDiscover}
+            className="ms-btn ms-btn-yellow h-8 inline-flex items-center gap-1.5 px-2.5 text-xs font-extrabold whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Radar className="w-3.5 h-3.5" />
+            <span>Discover</span>
+          </button>
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            className="ms-btn ms-btn-surface h-8 inline-flex items-center gap-1.5 px-2.5 text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Settings2 className="w-3.5 h-3.5" />
+            <span>Target</span>
+          </button>
+        </div>
       </div>
 
       {/* Search bar + compact QModMaster Poll Bar */}
