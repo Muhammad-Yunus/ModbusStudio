@@ -1,0 +1,1065 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ArrowLeft, Plus, PlugZap, RefreshCw, Unplug } from 'lucide-react';
+import type {
+  ByteOrder,
+  ConnectionProfile,
+  DataFormat,
+  ModbusConnectResponse,
+  ModbusReadResponse,
+  ModbusWriteResponse,
+  PacketLogEntry,
+  RegisterItem,
+  RegisterTable,
+} from './lib/modbusTypes';
+import {
+  DEFAULT_SAVED_PROFILES,
+  DEMO_PROFILE,
+  createDemoRegisters,
+} from './lib/demoProfiles';
+import {
+  TABLE_META,
+  formatFunctionCodeLabel,
+  formatModbusAddress,
+  safeCsvCell,
+} from './lib/modbusFormat';
+import { Header } from './components/Header';
+import { LandingView } from './components/LandingView';
+import { RegisterListPanel, type FilterTab } from './components/RegisterListPanel';
+import { RegisterInspectorPanel, type InspectorTab } from './components/RegisterInspectorPanel';
+import { AddRegisterModal, TargetConfigModal } from './components/Modals';
+import { Toast, type ToastMessage } from './components/Toast';
+
+const STORAGE_KEYS = {
+  dark: 'modbus_studio_dark',
+  profiles: 'modbus_studio_profiles',
+  maps: 'modbus_studio_maps_v1',
+};
+
+interface ReadChunk {
+  table: RegisterTable;
+  fc: 1 | 2 | 3 | 4;
+  address: number;
+  quantity: number;
+}
+
+/**
+ * Groups all mapped registers in the watch list into contiguous Modbus TCP read chunks
+ * respecting protocol PDU limits (125 registers / 2000 coils per request).
+ */
+function buildReadChunks(registers: RegisterItem[]): ReadChunk[] {
+  const tables: RegisterTable[] = ['holding', 'input', 'coil', 'discrete'];
+  const chunks: ReadChunk[] = [];
+
+  for (const table of tables) {
+    const fc = TABLE_META[table].readFc;
+    const isBit = table === 'coil' || table === 'discrete';
+    const maxQty = isBit ? 2000 : 120;
+    const offsets = Array.from(
+      new Set(
+        registers
+          .filter((r) => r.table === table)
+          .flatMap((r) =>
+            !isBit && (r.format === 'FLOAT32' || r.format === 'UINT32')
+              ? [r.address, r.address + 1]
+              : [r.address]
+          )
+      )
+    ).sort((a, b) => a - b);
+
+    if (offsets.length === 0) continue;
+
+    let start = offsets[0];
+    let end = offsets[0];
+
+    for (let i = 1; i < offsets.length; i++) {
+      const addr = offsets[i];
+      // Merge small gaps (<= 8 addresses) into a single Modbus TCP frame for efficiency
+      if (addr - end <= 8 && addr - start + 1 <= maxQty) {
+        end = addr;
+      } else {
+        chunks.push({ table, fc, address: start, quantity: end - start + 1 });
+        start = addr;
+        end = addr;
+      }
+    }
+    chunks.push({ table, fc, address: start, quantity: end - start + 1 });
+  }
+  return chunks;
+}
+
+function loadSavedMaps(): Record<string, RegisterItem[]> {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.maps);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, Partial<RegisterItem>[]>;
+    const normalized: Record<string, RegisterItem[]> = {};
+    for (const [key, list] of Object.entries(parsed)) {
+      if (!Array.isArray(list)) continue;
+      normalized[key] = list
+        .filter((r) => r && r.table && typeof r.address === 'number')
+        .map((r, i) => ({
+          id: r.id || `${r.table}-${r.address}-${i}`,
+          table: r.table as RegisterTable,
+          address: Number(r.address) || 0,
+          name: r.name || `Reg_${r.address}`,
+          description: r.description || '',
+          unit: r.unit,
+          scale: r.scale ?? 1,
+          format: (r.format as DataFormat) || 'UINT16',
+          access: TABLE_META[r.table as RegisterTable]?.access || 'RO',
+          rawValue: Number(r.rawValue) || 0,
+          wordHigh: r.wordHigh,
+          hasValue: Boolean(r.hasValue),
+          samples: Array.isArray(r.samples) ? r.samples : [],
+          min: r.min,
+          max: r.max,
+          updatedAt: typeof r.updatedAt === 'number' ? r.updatedAt : null,
+          autoMapped: r.autoMapped,
+          aliases: Array.isArray(r.aliases) ? r.aliases : [],
+        }));
+    }
+    return normalized;
+  } catch {
+    return {};
+  }
+}
+
+function saveProfileMap(profileId: string, regs: RegisterItem[]) {
+  try {
+    const all = loadSavedMaps();
+    all[profileId] = regs.map(({ samples, ...rest }) => ({
+      ...rest,
+      samples: samples.slice(-30),
+    }));
+    localStorage.setItem(STORAGE_KEYS.maps, JSON.stringify(all));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+function loadInitialDark(): boolean {
+  try {
+    return localStorage.getItem(STORAGE_KEYS.dark) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function loadSavedProfiles(): ConnectionProfile[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.profiles);
+    if (!raw) return DEFAULT_SAVED_PROFILES;
+    const parsed = JSON.parse(raw) as ConnectionProfile[];
+    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+  } catch {
+    // Ignore storage errors
+  }
+  return DEFAULT_SAVED_PROFILES;
+}
+
+export default function App() {
+  const [view, setView] = useState<'landing' | 'workspace'>('landing');
+  const [darkMode, setDarkMode] = useState<boolean>(loadInitialDark);
+  const [savedProfiles, setSavedProfiles] = useState<ConnectionProfile[]>(loadSavedProfiles);
+  const [activeProfile, setActiveProfile] = useState<ConnectionProfile>(DEMO_PROFILE);
+  const [connected, setConnected] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [connectionHint, setConnectionHint] = useState<string | null>(null);
+
+  const [registers, setRegisters] = useState<RegisterItem[]>(() => createDemoRegisters());
+  const [selectedId, setSelectedId] = useState<string | null>('hr-0');
+  const [listTab, setListTab] = useState<FilterTab>('all');
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('inspect');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [byteOrder, setByteOrder] = useState<ByteOrder>('AB CD');
+
+  // QModMaster scan controls
+  const [scanFc, setScanFc] = useState<1 | 2 | 3 | 4>(3);
+  const [scanAddress, setScanAddress] = useState(0);
+  const [scanQuantity, setScanQuantity] = useState(10);
+  const [isPolling, setIsPolling] = useState(false);
+  const [isReading, setIsReading] = useState(false);
+  const [pollCount, setPollCount] = useState(0);
+  const [lastLatencyMs, setLastLatencyMs] = useState<number | null>(null);
+  const [lastError, setLastError] = useState<string | null>(null);
+
+  const [packetLog, setPacketLog] = useState<PacketLogEntry[]>([]);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [addRegOpen, setAddRegOpen] = useState(false);
+  const [toast, setToast] = useState<ToastMessage | null>(null);
+  const toastTimer = useRef<number | null>(null);
+  const pollBusyRef = useRef(false);
+  const registersRef = useRef<RegisterItem[]>(registers);
+
+  useEffect(() => {
+    registersRef.current = registers;
+    if (view === 'workspace') {
+      saveProfileMap(activeProfile.id, registers);
+    }
+  }, [registers, activeProfile.id, view]);
+
+  // Sync Tailwind v4 .dark class on <html>
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', darkMode);
+    try {
+      localStorage.setItem(STORAGE_KEYS.dark, darkMode ? '1' : '0');
+    } catch {
+      // Ignore storage errors
+    }
+  }, [darkMode]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.profiles, JSON.stringify(savedProfiles));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [savedProfiles]);
+
+  const showToast = useCallback((text: string, tone: 'success' | 'error' = 'success') => {
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    setToast({ id: Date.now(), text, tone });
+    toastTimer.current = window.setTimeout(() => setToast(null), 3600);
+  }, []);
+
+  const appendLog = useCallback((entries: Omit<PacketLogEntry, 'id'>[]) => {
+    setPacketLog((prev) => {
+      const next = [
+        ...entries.map((e, idx) => ({ ...e, id: `${Date.now()}-${Math.random()}-${idx}` })),
+        ...prev,
+      ];
+      return next.slice(0, 120);
+    });
+  }, []);
+
+  const upsertProfile = useCallback((profile: ConnectionProfile) => {
+    setSavedProfiles((prev) => {
+      const idx = prev.findIndex((p) => p.id === profile.id);
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = profile;
+        return copy;
+      }
+      return [profile, ...prev].slice(0, 12);
+    });
+  }, []);
+
+  const performReadBatch = useCallback(
+    async (
+      profile: ConnectionProfile,
+      fc: 1 | 2 | 3 | 4,
+      address: number,
+      quantity: number,
+      silent = false
+    ) => {
+      const tableMap: Record<1 | 2 | 3 | 4, RegisterTable> = {
+        1: 'coil',
+        2: 'discrete',
+        3: 'holding',
+        4: 'input',
+      };
+      const table = tableMap[fc];
+
+      try {
+        const res = await fetch('/api/modbus/read', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            host: profile.host,
+            port: profile.port,
+            unitId: profile.unitId,
+            timeoutMs: profile.timeoutMs,
+            fc,
+            address,
+            quantity,
+          }),
+        });
+        const data = (await res.json()) as ModbusReadResponse;
+        setLastLatencyMs(data.latencyMs ?? null);
+
+        if (!data.ok) {
+          setLastError(data.error ?? 'Read failed');
+          appendLog([
+            {
+              timestamp: Date.now(),
+              direction: 'ERR',
+              fc,
+              address,
+              quantity,
+              unitId: profile.unitId,
+              hex: data.rxHex || data.txHex || '',
+              summary: `${formatFunctionCodeLabel(fc)} @${address}: ${data.error ?? 'Error'}`,
+              latencyMs: data.latencyMs,
+              isError: true,
+            },
+          ]);
+          if (!silent) showToast(data.error ?? 'Modbus read failed', 'error');
+          return false;
+        }
+
+        setLastError(null);
+        setPollCount((c) => c + 1);
+
+        appendLog([
+          {
+            requestId: data.requestId,
+            timestamp: data.timestamp,
+            direction: 'RX',
+            fc,
+            address,
+            quantity,
+            unitId: profile.unitId,
+            hex: data.rxHex,
+            summary: `${formatFunctionCodeLabel(fc)} ← ${data.values.length} vals${
+              data.attempts && data.attempts > 1 ? ` (retry #${data.attempts})` : ''
+            }`,
+            latencyMs: data.latencyMs,
+          },
+          {
+            requestId: data.requestId,
+            timestamp: data.timestamp,
+            direction: 'TX',
+            fc,
+            address,
+            quantity,
+            unitId: profile.unitId,
+            hex: data.txHex,
+            summary: `${formatFunctionCodeLabel(fc)} @${address} (${quantity})`,
+          },
+        ]);
+
+        // Merge real live RX values & timestamped raw samples into watch list
+        setRegisters((prev) => {
+          const next = [...prev];
+          const rxTs = data.timestamp || Date.now();
+          data.values.forEach((val, idx) => {
+            const addr = address + idx;
+            const existingIdx = next.findIndex((r) => r.table === table && r.address === addr);
+            const companionHigh = idx + 1 < data.values.length ? data.values[idx + 1] : undefined;
+            if (existingIdx >= 0) {
+              const cur = next[existingIdx];
+              const nextWordHigh = companionHigh !== undefined ? companionHigh : cur.wordHigh;
+              const nextSamples = [
+                ...cur.samples.slice(-59),
+                { ts: rxTs, raw: val, wordHigh: nextWordHigh },
+              ];
+              next[existingIdx] = {
+                ...cur,
+                rawValue: val,
+                wordHigh: nextWordHigh,
+                hasValue: true,
+                samples: nextSamples,
+                updatedAt: rxTs,
+              };
+            } else if (!silent) {
+              next.push({
+                id: `${table}-${addr}`,
+                table,
+                address: addr,
+                name: `${TABLE_META[table].short}_${formatModbusAddress(table, addr)}`,
+                description: `Discovered via ${formatFunctionCodeLabel(fc)}`,
+                format: table === 'coil' || table === 'discrete' ? 'BIN' : 'UINT16',
+                access: TABLE_META[table].access,
+                rawValue: val,
+                wordHigh: companionHigh,
+                hasValue: true,
+                samples: [{ ts: rxTs, raw: val, wordHigh: companionHigh }],
+                min: 0,
+                max: table === 'coil' || table === 'discrete' ? 1 : 65535,
+                updatedAt: rxTs,
+                autoMapped: false,
+                aliases: [`addr_${addr}`],
+              });
+            }
+          });
+          return next;
+        });
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Network error reading target';
+        setLastError(msg);
+        if (!silent) showToast(msg, 'error');
+        return false;
+      }
+    },
+    [appendLog, showToast]
+  );
+
+  const pollAllTables = useCallback(
+    async (profile: ConnectionProfile, silent = true) => {
+      if (pollBusyRef.current) return;
+      pollBusyRef.current = true;
+      setIsReading(true);
+      try {
+        const chunks = buildReadChunks(registersRef.current);
+        if (chunks.length === 0) {
+          await performReadBatch(profile, scanFc, scanAddress, scanQuantity, silent);
+        } else {
+          for (const chunk of chunks) {
+            await performReadBatch(profile, chunk.fc, chunk.address, chunk.quantity, silent);
+          }
+        }
+      } finally {
+        pollBusyRef.current = false;
+        setIsReading(false);
+      }
+    },
+    [performReadBatch, scanAddress, scanFc, scanQuantity]
+  );
+
+  const connectProfile = useCallback(
+    async (profile: ConnectionProfile, enterWorkspace = true) => {
+      setConnecting(true);
+      setConnectionError(null);
+      setConnectionHint(null);
+      try {
+        const res = await fetch('/api/modbus/connect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            host: profile.host,
+            port: profile.port,
+            unitId: profile.unitId,
+            timeoutMs: profile.timeoutMs,
+          }),
+        });
+        const data = (await res.json()) as ModbusConnectResponse;
+        if (!data.ok) {
+          setConnected(false);
+          setConnectionError(data.error ?? 'Failed to connect to target.');
+          setConnectionHint(data.hint ?? null);
+          showToast(data.error ?? 'Connection failed', 'error');
+          return false;
+        }
+
+        setActiveProfile(profile);
+        upsertProfile(profile);
+        setConnected(true);
+        setLastLatencyMs(data.latencyMs);
+        setLastError(null);
+
+        if (profile.mode === 'demo') {
+          const demoRegs = createDemoRegisters();
+          setRegisters(demoRegs);
+          registersRef.current = demoRegs;
+          setSelectedId(demoRegs[0].id);
+          setPacketLog([]);
+          setPollCount(0);
+          setIsPolling(true);
+          if (enterWorkspace) setView('workspace');
+          showToast(`${profile.name} demo loaded (${demoRegs.length} registers)`);
+          void pollAllTables(profile, true);
+        } else {
+          const savedMap = loadSavedMaps()[profile.id];
+          if (savedMap && savedMap.length > 0) {
+            setRegisters(savedMap);
+            registersRef.current = savedMap;
+            setSelectedId(savedMap[0].id);
+          } else {
+            // Start cleanly when connecting to a real PLC/Moxa device so demo data never masks real reads
+            setRegisters([]);
+            registersRef.current = [];
+            setSelectedId(null);
+          }
+          setPacketLog([]);
+          setPollCount(0);
+          if (enterWorkspace) setView('workspace');
+          setIsPolling(false);
+          showToast(`Connected to ${profile.host}:${profile.port} (${data.latencyMs} ms)`);
+          void performReadBatch(profile, scanFc, scanAddress, scanQuantity, false);
+        }
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to reach Modbus backend.';
+        setConnected(false);
+        setConnectionError(msg);
+        showToast(msg, 'error');
+        return false;
+      } finally {
+        setConnecting(false);
+      }
+    },
+    [performReadBatch, pollAllTables, scanAddress, scanFc, scanQuantity, showToast, upsertProfile]
+  );
+
+  // Auto Poll timer
+  useEffect(() => {
+    if (!connected || !isPolling || view !== 'workspace') return;
+    const timer = window.setInterval(() => {
+      if (activeProfile.mode === 'demo') {
+        void pollAllTables(activeProfile, true);
+      } else {
+        void performReadBatch(activeProfile, scanFc, scanAddress, scanQuantity, true);
+      }
+    }, activeProfile.pollIntervalMs);
+    return () => window.clearInterval(timer);
+  }, [activeProfile, connected, isPolling, performReadBatch, pollAllTables, scanAddress, scanFc, scanQuantity, view]);
+
+  const handleConnectFromLanding = (host: string, port: number, unitId: number, name?: string) => {
+    const isDemo = host.toLowerCase().startsWith('demo://');
+    const id = isDemo ? DEMO_PROFILE.id : `tcp-${host}-${port}-${unitId}`;
+    const existing = savedProfiles.find((p) => p.id === id);
+    const profile: ConnectionProfile = {
+      id,
+      name: name || existing?.name || (isDemo ? DEMO_PROFILE.name : `Modbus ${host}`),
+      host,
+      port,
+      unitId,
+      timeoutMs: existing?.timeoutMs ?? 2500,
+      pollIntervalMs: existing?.pollIntervalMs ?? 1000,
+      mode: isDemo ? 'demo' : 'tcp',
+      notes: existing?.notes,
+    };
+    void connectProfile(profile, true);
+  };
+
+  const handleLaunchDemo = () => {
+    void connectProfile(DEMO_PROFILE, true);
+  };
+
+  const handleToggleConnection = async () => {
+    if (connected) {
+      setIsPolling(false);
+      setConnected(false);
+      try {
+        await fetch('/api/modbus/disconnect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ host: activeProfile.host, port: activeProfile.port }),
+        });
+      } catch {
+        // Ignore network error on disconnect cleanup
+      }
+      showToast(`Disconnected from ${activeProfile.name}`);
+    } else {
+      void connectProfile(activeProfile, false);
+    }
+  };
+
+  const handleReadOnce = async () => {
+    if (!connected) {
+      const ok = await connectProfile(activeProfile, false);
+      if (!ok) return;
+    }
+    setIsReading(true);
+    try {
+      await performReadBatch(activeProfile, scanFc, scanAddress, scanQuantity, false);
+    } finally {
+      setIsReading(false);
+    }
+  };
+
+  const handleWriteHolding = async (
+    item: RegisterItem,
+    _input: string | number,
+    overrideFc: 6 | 16 = 6,
+    overrideWords?: number[]
+  ) => {
+    const words = (overrideWords && overrideWords.length > 0 ? overrideWords : [Number(_input) || 0]).map(
+      (w) => Math.max(0, Math.min(65535, Math.round(w)))
+    );
+    const fc: 6 | 16 = overrideFc === 16 || words.length > 1 ? 16 : 6;
+
+    try {
+      const res = await fetch('/api/modbus/write', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          host: activeProfile.host,
+          port: activeProfile.port,
+          unitId: activeProfile.unitId,
+          timeoutMs: activeProfile.timeoutMs,
+          fc,
+          address: item.address,
+          values: words,
+        }),
+      });
+      const data = (await res.json()) as ModbusWriteResponse;
+      setLastLatencyMs(data.latencyMs ?? null);
+
+      if (!data.ok) {
+        setLastError(data.error ?? 'Write rejected');
+        appendLog([
+          {
+            requestId: data.requestId,
+            timestamp: data.timestamp,
+            direction: 'ERR',
+            fc,
+            address: item.address,
+            quantity: words.length,
+            unitId: activeProfile.unitId,
+            hex: data.rxHex || data.txHex || '',
+            summary: `FC${String(fc).padStart(2, '0')} @${item.address} FAILED: ${data.error}`,
+            isError: true,
+          },
+        ]);
+        showToast(data.error ?? 'Write failed', 'error');
+        return;
+      }
+
+      setLastError(null);
+      const rxTs = data.timestamp || Date.now();
+      setRegisters((prev) =>
+        prev.map((r) => {
+          if (r.id === item.id) {
+            const nextHigh = words.length > 1 ? words[1] : r.wordHigh;
+            return {
+              ...r,
+              rawValue: words[0],
+              wordHigh: nextHigh,
+              hasValue: true,
+              samples: [...r.samples.slice(-59), { ts: rxTs, raw: words[0], wordHigh: nextHigh }],
+              updatedAt: rxTs,
+            };
+          }
+          if (words.length > 1 && r.table === item.table && r.address === item.address + 1) {
+            return {
+              ...r,
+              rawValue: words[1],
+              hasValue: true,
+              samples: [...r.samples.slice(-59), { ts: rxTs, raw: words[1] }],
+              updatedAt: rxTs,
+            };
+          }
+          return r;
+        })
+      );
+      appendLog([
+        {
+          requestId: data.requestId,
+          timestamp: rxTs,
+          direction: 'RX',
+          fc,
+          address: item.address,
+          quantity: words.length,
+          unitId: activeProfile.unitId,
+          hex: data.rxHex,
+          summary: `FC${String(fc).padStart(2, '0')} ACK ${item.name} = [${words.join(', ')}]`,
+          latencyMs: data.latencyMs,
+        },
+        {
+          requestId: data.requestId,
+          timestamp: rxTs,
+          direction: 'TX',
+          fc,
+          address: item.address,
+          quantity: words.length,
+          unitId: activeProfile.unitId,
+          hex: data.txHex,
+          summary: `FC${String(fc).padStart(2, '0')} Write ${item.name} ← [${words.join(', ')}]`,
+        },
+      ]);
+      showToast(`Verified write to ${item.name} (FC${String(fc).padStart(2, '0')})`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Write failed', 'error');
+    }
+  };
+
+  const handleForceCoil = async (item: RegisterItem, on: boolean) => {
+    try {
+      const res = await fetch('/api/modbus/write', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          host: activeProfile.host,
+          port: activeProfile.port,
+          unitId: activeProfile.unitId,
+          timeoutMs: activeProfile.timeoutMs,
+          fc: 5,
+          address: item.address,
+          value: on ? 1 : 0,
+        }),
+      });
+      const data = (await res.json()) as ModbusWriteResponse;
+      setLastLatencyMs(data.latencyMs ?? null);
+
+      if (!data.ok) {
+        setLastError(data.error ?? 'Coil write rejected');
+        showToast(data.error ?? 'Coil write failed', 'error');
+        return;
+      }
+
+      setLastError(null);
+      const rxTs = data.timestamp || Date.now();
+      setRegisters((prev) =>
+        prev.map((r) =>
+          r.id === item.id
+            ? {
+                ...r,
+                rawValue: on ? 1 : 0,
+                hasValue: true,
+                samples: [...r.samples.slice(-59), { ts: rxTs, raw: on ? 1 : 0 }],
+                updatedAt: rxTs,
+              }
+            : r
+        )
+      );
+      appendLog([
+        {
+          requestId: data.requestId,
+          timestamp: rxTs,
+          direction: 'RX',
+          fc: 5,
+          address: item.address,
+          quantity: 1,
+          unitId: activeProfile.unitId,
+          hex: data.rxHex,
+          summary: `FC05 ACK ${item.name} = ${on ? 'ON' : 'OFF'}`,
+          latencyMs: data.latencyMs,
+        },
+        {
+          requestId: data.requestId,
+          timestamp: rxTs,
+          direction: 'TX',
+          fc: 5,
+          address: item.address,
+          quantity: 1,
+          unitId: activeProfile.unitId,
+          hex: data.txHex,
+          summary: `FC05 Force ${item.name} → ${on ? 'ON (FF00)' : 'OFF (0000)'}`,
+        },
+      ]);
+      showToast(`${item.name} forced ${on ? 'ON' : 'OFF'} (FC05)`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Coil force failed', 'error');
+    }
+  };
+
+  const handlePulseCoil = (item: RegisterItem) => {
+    void handleForceCoil(item, true);
+    window.setTimeout(() => {
+      void handleForceCoil(item, false);
+    }, 550);
+  };
+
+  const handleCopyText = (text: string, label: string) => {
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text).then(
+        () => showToast(label),
+        () => showToast('Copy unavailable in browser context', 'error')
+      );
+    } else {
+      showToast(label);
+    }
+  };
+
+  const handleExportCsv = () => {
+    const header = ['Table', 'Address', 'Offset', 'Name', 'Access', 'Format', 'RawValue', 'Unit', 'Scale', 'Description'];
+    const rows = registers.map((r) => [
+      safeCsvCell(TABLE_META[r.table].label),
+      safeCsvCell(formatModbusAddress(r.table, r.address)),
+      safeCsvCell(r.address),
+      safeCsvCell(r.name),
+      safeCsvCell(r.access),
+      safeCsvCell(r.format),
+      safeCsvCell(r.hasValue ? r.rawValue : ''),
+      safeCsvCell(r.unit),
+      safeCsvCell(r.scale ?? 1),
+      safeCsvCell(r.description),
+    ]);
+    const csv = [header.join(','), ...rows.map((r) => r.join(','))].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `modbus-studio-${activeProfile.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast(`Exported ${registers.length} registers to CSV`);
+  };
+
+  const handleExportJson = () => {
+    const payload = {
+      app: 'Modbus Studio',
+      exportedAt: new Date().toISOString(),
+      profile: activeProfile,
+      registers: registers.map(({ samples: _s, updatedAt: _u, hasValue: _hv, ...rest }) => rest),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `modbus-map-${activeProfile.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast(`Exported register map JSON (${registers.length} items)`);
+  };
+
+  const handleImportJson = async (file: File) => {
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as { registers?: Partial<RegisterItem>[]; profile?: ConnectionProfile };
+      if (!Array.isArray(parsed.registers)) {
+        showToast('Invalid JSON map: missing registers array', 'error');
+        return;
+      }
+      const imported: RegisterItem[] = parsed.registers
+        .filter((r) => r.table && typeof r.address === 'number')
+        .map((r, i) => ({
+          id: r.id || `imp-${i}-${Date.now()}`,
+          table: r.table as RegisterTable,
+          address: Number(r.address) || 0,
+          name: r.name || `Reg_${r.address}`,
+          description: r.description || '',
+          unit: r.unit,
+          scale: r.scale ?? 1,
+          format: (r.format as DataFormat) || 'UINT16',
+          access: TABLE_META[r.table as RegisterTable]?.access || 'RO',
+          rawValue: 0,
+          hasValue: false,
+          samples: [],
+          min: r.min,
+          max: r.max,
+          updatedAt: null,
+          aliases: Array.isArray(r.aliases) ? r.aliases : [],
+        }));
+      if (imported.length === 0) {
+        showToast('No valid registers found in JSON file', 'error');
+        return;
+      }
+      setRegisters(imported);
+      setSelectedId(imported[0].id);
+      if (parsed.profile?.host) {
+        setActiveProfile({ ...activeProfile, ...parsed.profile });
+      }
+      showToast(`Imported ${imported.length} registers from JSON`);
+    } catch {
+      showToast('Failed to parse JSON register map', 'error');
+    }
+  };
+
+  const handleResetDemo = async () => {
+    await fetch('/api/modbus/demo/reset', { method: 'POST' });
+    const fresh = createDemoRegisters();
+    setRegisters(fresh);
+    setSelectedId(fresh[0].id);
+    setPollCount(0);
+    void pollAllTables(activeProfile, true);
+    showToast('Demo PLC registers reset to defaults');
+  };
+
+  const selectedRegister = registers.find((r) => r.id === selectedId) ?? registers[0] ?? null;
+
+  const navigateRegister = (delta: number) => {
+    if (registers.length === 0) return;
+    const curIdx = Math.max(0, registers.findIndex((r) => r.id === selectedRegister?.id));
+    const nextIdx = (curIdx + delta + registers.length) % registers.length;
+    setSelectedId(registers[nextIdx].id);
+  };
+
+  return (
+    <div className="min-h-screen flex flex-col">
+      <Header
+        view={view}
+        darkMode={darkMode}
+        connected={connected}
+        connecting={connecting}
+        onToggleDark={() => setDarkMode((d) => !d)}
+        onGoHome={() => {
+          setIsPolling(false);
+          setView('landing');
+        }}
+        onLaunchDemo={handleLaunchDemo}
+        onAddRegister={() => setAddRegOpen(true)}
+        onToggleConnection={handleToggleConnection}
+        onOpenPacketLog={() => {
+          setView('workspace');
+          setInspectorTab('export');
+        }}
+      />
+
+      {view === 'landing' ? (
+        <LandingView
+          savedProfiles={savedProfiles}
+          connecting={connecting}
+          connectionError={connectionError}
+          connectionHint={connectionHint}
+          onConnectTarget={handleConnectFromLanding}
+          onLaunchDemo={handleLaunchDemo}
+          onDeleteProfile={(id) => {
+            setSavedProfiles((prev) => prev.filter((p) => p.id !== id));
+            showToast('Saved profile removed');
+          }}
+        />
+      ) : (
+        <main className="flex-1 ms-workspace-bg px-3 sm:px-6 py-4 sm:py-5">
+          <div className="max-w-[1320px] mx-auto space-y-4">
+            {/* Target Summary Strip (exact match to Screenshot 2 top bar!) */}
+            <div className="ms-bar px-3.5 sm:px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsPolling(false);
+                    setView('landing');
+                  }}
+                  className="ms-btn ms-btn-surface inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Back</span>
+                </button>
+
+                <span className="text-[var(--ms-ink)]/40 select-none hidden sm:inline font-bold">|</span>
+
+                <span className="text-[14px] sm:text-[15px] font-extrabold text-[var(--ms-text)] truncate">
+                  {activeProfile.name}
+                </span>
+
+                {activeProfile.mode === 'demo' ? (
+                  <span className="text-[11px] font-extrabold px-2 py-0.5 rounded-[6px] bg-[#ffcf33] text-[#111111] border-2 border-[#111111] shrink-0 leading-tight">
+                    Demo
+                  </span>
+                ) : (
+                  <span
+                    className={`text-[11px] font-extrabold px-2 py-0.5 rounded-[6px] border-2 border-[var(--ms-ink)] inline-flex items-center gap-1.5 shrink-0 leading-tight ${
+                      connected
+                        ? 'bg-[#315eff] text-white'
+                        : 'bg-[var(--ms-card-subtle)] text-[var(--ms-muted)]'
+                    }`}
+                  >
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        connected ? 'bg-[#ffcf33]' : 'bg-[#64748b]'
+                      }`}
+                    />
+                    {connected ? 'TCP Live' : 'Offline'}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2.5 text-[12px] font-semibold tabular-nums text-[var(--ms-muted)]">
+                <span className="hidden md:inline">
+                  {registers.length} registers · Unit {activeProfile.unitId} · {activeProfile.pollIntervalMs} ms
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void pollAllTables(activeProfile, false)}
+                  disabled={isReading}
+                  className="ms-btn ms-btn-surface h-8 inline-flex items-center gap-1 px-2.5 text-xs font-bold cursor-pointer whitespace-nowrap"
+                >
+                  <RefreshCw className={`w-3 h-3 ${isReading ? 'animate-spin' : ''}`} />
+                  <span>Sync All</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAddRegOpen(true)}
+                  className="sm:hidden ms-btn ms-btn-surface h-8 inline-flex items-center gap-1 px-2 text-xs font-bold cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>Add</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleToggleConnection}
+                  className="md:hidden ms-btn ms-btn-surface h-8 inline-flex items-center gap-1 px-2 text-xs font-bold cursor-pointer"
+                >
+                  {connected ? <Unplug className="w-3 h-3" /> : <PlugZap className="w-3 h-3" />}
+                </button>
+              </div>
+            </div>
+
+            {/* Main 2-Column Split Workspace (exact match to Screenshot 2!) */}
+            <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.25fr)_minmax(380px,0.92fr)] gap-4 sm:gap-5 items-start">
+              <RegisterListPanel
+                registers={registers}
+                selectedId={selectedRegister?.id ?? null}
+                activeTab={listTab}
+                searchQuery={searchQuery}
+                byteOrder={byteOrder}
+                isPolling={isPolling}
+                isReading={isReading}
+                scanFc={scanFc}
+                scanAddress={scanAddress}
+                scanQuantity={scanQuantity}
+                onTabChange={setListTab}
+                onSearchChange={setSearchQuery}
+                onSelectRegister={(id) => {
+                  setSelectedId(id);
+                  setInspectorTab('inspect');
+                }}
+                onFormatChange={(id, format) => {
+                  setRegisters((prev) => prev.map((r) => (r.id === id ? { ...r, format } : r)));
+                }}
+                onDeleteRegister={(id) => {
+                  setRegisters((prev) => prev.filter((r) => r.id !== id));
+                  if (selectedId === id) setSelectedId(null);
+                  showToast('Register removed from watch list');
+                }}
+                onQuickCoilToggle={(item) => void handleForceCoil(item, !item.rawValue)}
+                onOpenSettings={() => setSettingsOpen(true)}
+                onScanFcChange={setScanFc}
+                onScanAddressChange={setScanAddress}
+                onScanQuantityChange={setScanQuantity}
+                onReadOnce={() => void handleReadOnce()}
+                onTogglePolling={() => setIsPolling((p) => !p)}
+              />
+
+              <RegisterInspectorPanel
+                selected={selectedRegister}
+                registersCount={registers.length}
+                unitId={activeProfile.unitId}
+                byteOrder={byteOrder}
+                pollIntervalMs={activeProfile.pollIntervalMs}
+                pollCount={pollCount}
+                lastLatencyMs={lastLatencyMs}
+                lastError={lastError}
+                isPolling={isPolling}
+                isDemoMode={activeProfile.mode === 'demo'}
+                activeTab={inspectorTab}
+                packetLog={packetLog}
+                onTabChange={setInspectorTab}
+                onFormatChange={(id, format) => {
+                  setRegisters((prev) => prev.map((r) => (r.id === id ? { ...r, format } : r)));
+                }}
+                onByteOrderChange={(order) => {
+                  setByteOrder(order);
+                  showToast(`Byte order set to ${order}`);
+                }}
+                onTogglePolling={() => setIsPolling((p) => !p)}
+                onPrevRegister={() => navigateRegister(-1)}
+                onNextRegister={() => navigateRegister(1)}
+                onWriteHolding={(item, input, fc, words) => void handleWriteHolding(item, input, fc, words)}
+                onForceCoil={(item, on) => void handleForceCoil(item, on)}
+                onPulseCoil={handlePulseCoil}
+                onCopyText={handleCopyText}
+                onExportCsv={handleExportCsv}
+                onExportJson={handleExportJson}
+                onImportJson={(f) => void handleImportJson(f)}
+                onClearLog={() => {
+                  setPacketLog([]);
+                  showToast('Bus monitor cleared');
+                }}
+                onResetDemo={() => void handleResetDemo()}
+              />
+            </div>
+          </div>
+        </main>
+      )}
+
+      <TargetConfigModal
+        open={settingsOpen}
+        profile={activeProfile}
+        connecting={connecting}
+        onClose={() => setSettingsOpen(false)}
+        onSaveAndConnect={(next) => {
+          setSettingsOpen(false);
+          void connectProfile(next, false);
+        }}
+      />
+
+      <AddRegisterModal
+        open={addRegOpen}
+        onClose={() => setAddRegOpen(false)}
+        onAdd={(reg) => {
+          setRegisters((prev) => [reg, ...prev]);
+          setSelectedId(reg.id);
+          setInspectorTab('inspect');
+          showToast(`Added ${reg.name} (${formatModbusAddress(reg.table, reg.address)})`);
+        }}
+      />
+
+      <Toast toast={toast} onDismiss={() => setToast(null)} />
+    </div>
+  );
+}

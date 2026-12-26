@@ -1,0 +1,232 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --ms-sky-top: #d8e8ff;
+  --ms-sky-bottom: #e8f1ff;
+  --ms-workspace: #e9f1ff;
+  --ms-cream: #fcf9ef;
+  --ms-card: #ffffff;
+  --ms-card-subtle: #f4f7fc;
+  --ms-ink: #111111;
+  --ms-shadow-color: #111111;
+  --ms-text: #111827;
+  --ms-muted: #525e73;
+  --ms-blue: #315eff;
+  --ms-blue-hover: #244de6;
+  --ms-yellow: #ffcf33;
+  --ms-yellow-hover: #f5be14;
+  --ms-row-active: #e6f0ff;
+  --ms-row-hover: #f5f8ff;
+  --ms-grid-a: #f8fafd;
+  --ms-grid-b: #e6edf7;
+}
+
+.dark {
+  --ms-sky-top: #0f172a;
+  --ms-sky-bottom: #16223b;
+  --ms-workspace: #0e1629;
+  --ms-cream: #111a2e;
+  --ms-card: #18233c;
+  --ms-card-subtle: #1e2b48;
+  --ms-ink: #dce6fa;
+  --ms-shadow-color: #020617;
+  --ms-text: #f1f5ff;
+  --ms-muted: #9eb0cf;
+  --ms-blue: #466eff;
+  --ms-blue-hover: #355be8;
+  --ms-yellow: #ffcf33;
+  --ms-yellow-hover: #f5be14;
+  --ms-row-active: #203159;
+  --ms-row-hover: #1d2a47;
+  --ms-grid-a: #151f35;
+  --ms-grid-b: #1e2b47;
+}
+
+@layer base {
+  html {
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    background-color: var(--ms-cream);
+    color: var(--ms-text);
+    scroll-behavior: smooth;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--ms-cream);
+    color: var(--ms-text);
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+}
+
+.ms-hero-bg {
+  background: linear-gradient(180deg, var(--ms-sky-top) 0%, var(--ms-sky-bottom) 100%);
+}
+
+.ms-workspace-bg {
+  background-color: var(--ms-workspace);
+}
+
+.ms-cream-bg {
+  background-color: var(--ms-cream);
+}
+
+.ms-card {
+  background-color: var(--ms-card);
+  border: 2px solid var(--ms-ink);
+  box-shadow: 4px 4px 0px var(--ms-shadow-color);
+  border-radius: 14px;
+}
+
+.ms-card-sm {
+  background-color: var(--ms-card);
+  border: 2px solid var(--ms-ink);
+  box-shadow: 3px 3px 0px var(--ms-shadow-color);
+  border-radius: 12px;
+}
+
+.ms-bar {
+  background-color: var(--ms-card);
+  border: 2px solid var(--ms-ink);
+  box-shadow: 3px 3px 0px var(--ms-shadow-color);
+  border-radius: 12px;
+}
+
+.ms-btn {
+  border: 2px solid var(--ms-ink);
+  box-shadow: 2px 2px 0px var(--ms-shadow-color);
+  border-radius: 8px;
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 140ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 140ms ease;
+}
+
+.ms-btn:hover:not(:disabled) {
+  transform: translate(-1px, -1px);
+  box-shadow: 3px 3px 0px var(--ms-shadow-color);
+}
+
+.ms-btn:active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow: 0px 0px 0px var(--ms-shadow-color);
+}
+
+.ms-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.ms-btn-blue {
+  background-color: var(--ms-blue);
+  color: #ffffff;
+}
+
+.ms-btn-blue:hover:not(:disabled) {
+  background-color: var(--ms-blue-hover);
+}
+
+.ms-btn-yellow {
+  background-color: var(--ms-yellow);
+  color: #111111;
+  border-color: #111111;
+}
+
+.dark .ms-btn-yellow {
+  border-color: #dce6fa;
+}
+
+.ms-btn-yellow:hover:not(:disabled) {
+  background-color: var(--ms-yellow-hover);
+}
+
+.ms-btn-surface {
+  background-color: var(--ms-card);
+  color: var(--ms-text);
+}
+
+.ms-btn-surface:hover:not(:disabled) {
+  background-color: var(--ms-card-subtle);
+}
+
+.ms-btn-dark {
+  background-color: #111111;
+  color: #ffffff;
+}
+
+.dark .ms-btn-dark {
+  background-color: #e2e8f0;
+  color: #0f172a;
+}
+
+.ms-input {
+  background-color: var(--ms-card);
+  color: var(--ms-text);
+  border: 1.5px solid var(--ms-ink);
+  border-radius: 8px;
+  transition: box-shadow 140ms ease, border-color 140ms ease;
+}
+
+.ms-input:focus {
+  outline: none;
+  border-color: var(--ms-blue);
+  box-shadow: 0 0 0 3px rgba(49, 94, 255, 0.22);
+}
+
+.ms-scope-grid {
+  background-image: linear-gradient(45deg, var(--ms-grid-b) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--ms-grid-b) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--ms-grid-b) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--ms-grid-b) 75%);
+  background-size: 20px 20px;
+  background-position: 0 0, 0 10px, 10px -10px, -10px 0px;
+  background-color: var(--ms-grid-a);
+}
+
+.ms-scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.ms-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.ms-scroll::-webkit-scrollbar-thumb {
+  background: rgba(82, 94, 115, 0.35);
+  border-radius: 999px;
+}
+
+.ms-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(82, 94, 115, 0.55);
+}
+
+@keyframes ms-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.ms-toast-enter {
+  animation: ms-toast-in 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ms-btn,
+  .ms-toast-enter {
+    animation: none;
+    transition: none;
+  }
+}

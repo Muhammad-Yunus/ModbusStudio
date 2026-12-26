@@ -1,0 +1,6 @@
+{
+  "name": "Modbus Studio",
+  "description": "QModMaster-inspired Modbus TCP explorer for PLCs, Moxa gateways, live register polling, bit inspection, and setpoint control.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
