@@ -347,12 +347,14 @@ export function RegisterListPanel({
                     ) : (
                       <span
                         className={`px-2 py-0.5 text-[10.5px] font-extrabold rounded-[6px] border-[1.5px] border-[var(--ms-ink)] ${
-                          item.rawValue
-                            ? 'bg-[#ffcf33] text-[#111111]'
-                            : 'bg-[var(--ms-card-subtle)] text-[var(--ms-muted)]'
+                          !item.hasValue
+                            ? 'bg-[var(--ms-card-subtle)] text-[var(--ms-muted)] opacity-75'
+                            : item.rawValue
+                              ? 'bg-[#ffcf33] text-[#111111]'
+                              : 'bg-[var(--ms-card-subtle)] text-[var(--ms-muted)]'
                         }`}
                       >
-                        {item.rawValue ? 'HIGH' : 'LOW'}
+                        {!item.hasValue ? '—' : item.rawValue ? 'HIGH' : 'LOW'}
                       </span>
                     )
                   ) : (

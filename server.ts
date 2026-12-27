@@ -985,6 +985,10 @@ app.post('/api/modbus/read', async (req: Request, res: Response) => {
     res.status(400).json({ ok: false, requestId, error: `Quantity must be between 1 and ${maxQty}.` });
     return;
   }
+  if (address + quantity > 65536) {
+    res.status(400).json({ ok: false, requestId, error: 'Address + quantity exceeds Modbus 16-bit range (65535).' });
+    return;
+  }
 
   if (target.isDemo) {
     const result = runDemoRead(target.unitId, fc, address, quantity);
@@ -1137,13 +1141,33 @@ app.post('/api/modbus/write', async (req: Request, res: Response) => {
   }
 
   const maxWrite = fc === 15 ? 1968 : fc === 16 ? 123 : 1;
-  const values: number[] = rawValues.map((v: unknown) => Math.round(Number(v)));
-  if (values.length === 0 || values.length > maxWrite || values.some((v) => !Number.isFinite(v))) {
+  if (rawValues.length === 0 || rawValues.length > maxWrite) {
     res.status(400).json({
       ok: false,
       requestId,
-      error: `Provide 1 to ${maxWrite} valid numeric values for FC${fc}.`,
+      error: `Provide 1 to ${maxWrite} valid values for FC${fc}.`,
     });
+    return;
+  }
+  if (address + rawValues.length > 65536) {
+    res.status(400).json({ ok: false, requestId, error: 'Address + write quantity exceeds Modbus 16-bit range (65535).' });
+    return;
+  }
+  const values: number[] = rawValues.map((v: unknown) => {
+    if (typeof v === 'boolean') return v ? 1 : 0;
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.round(n) : NaN;
+  });
+  if (values.some((v) => !Number.isFinite(v))) {
+    res.status(400).json({
+      ok: false,
+      requestId,
+      error: `All values for FC${fc} must be valid numbers.`,
+    });
+    return;
+  }
+  if ((fc === 5 || fc === 15) && values.some((v) => v !== 0 && v !== 1)) {
+    res.status(400).json({ ok: false, requestId, error: 'Coil values must be 0, 1, or boolean.' });
     return;
   }
   if ((fc === 6 || fc === 16) && values.some((v) => v < 0 || v > 65535)) {

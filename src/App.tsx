@@ -33,6 +33,7 @@ import { AddRegisterModal, TargetConfigModal } from './components/Modals';
 import { DiscoveryModal } from './components/DiscoveryModal';
 import { ImportProfileModal } from './components/ImportProfileModal';
 import { SettingsModal } from './components/SettingsModal';
+import { ConfirmDialog, type ConfirmDialogState } from './components/ConfirmDialog';
 import { Toast, type ToastMessage } from './components/Toast';
 
 const STORAGE_KEYS = {
@@ -139,7 +140,7 @@ function buildReadChunks(registers: RegisterItem[]): ReadChunk[] {
         registers
           .filter((r) => r.table === table)
           .flatMap((r) =>
-            !isBit && (r.format === 'FLOAT32' || r.format === 'UINT32')
+            !isBit && (r.format === 'FLOAT32' || r.format === 'UINT32') && r.address < 65535
               ? [r.address, r.address + 1]
               : [r.address]
           )
@@ -271,6 +272,7 @@ export default function App() {
   const [addRegOpen, setAddRegOpen] = useState(false);
   const [discoverOpen, setDiscoverOpen] = useState(false);
   const [importProfileOpen, setImportProfileOpen] = useState(false);
+  const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const toastTimer = useRef<number | null>(null);
   const pollBusyRef = useRef(false);
@@ -443,23 +445,29 @@ export default function App() {
         ]);
 
         // Merge real live RX values & timestamped raw samples into watch list
+        const isBitTable = table === 'coil' || table === 'discrete';
         setRegisters((prev) => {
           const next = [...prev];
           const rxTs = data.timestamp || Date.now();
           data.values.forEach((val, idx) => {
             const addr = address + idx;
             const existingIdx = next.findIndex((r) => r.table === table && r.address === addr);
-            const companionHigh = idx + 1 < data.values.length ? data.values[idx + 1] : undefined;
+            const companionHigh =
+              !isBitTable && idx + 1 < data.values.length ? data.values[idx + 1] : undefined;
             if (existingIdx >= 0) {
               const cur = next[existingIdx];
-              const nextWordHigh = companionHigh !== undefined ? companionHigh : cur.wordHigh;
+              const nextWordHigh = isBitTable
+                ? undefined
+                : companionHigh !== undefined
+                  ? companionHigh
+                  : cur.wordHigh;
               const nextSamples = [
                 ...cur.samples.slice(-59),
-                { ts: rxTs, raw: val, wordHigh: nextWordHigh },
+                { ts: rxTs, raw: isBitTable ? (val ? 1 : 0) : val, wordHigh: nextWordHigh },
               ];
               next[existingIdx] = {
                 ...cur,
-                rawValue: val,
+                rawValue: isBitTable ? (val ? 1 : 0) : val,
                 wordHigh: nextWordHigh,
                 hasValue: true,
                 samples: nextSamples,
@@ -573,18 +581,24 @@ export default function App() {
             setRegisters(savedMap);
             registersRef.current = savedMap;
             setSelectedId(savedMap[0].id);
+            setPacketLog([]);
+            setPollCount(0);
+            if (enterWorkspace) setView('workspace');
+            setIsPolling(false);
+            showToast(`Connected to ${profile.host}:${profile.port} (${data.latencyMs} ms)`);
+            void pollAllTables(profile, true);
           } else {
             // Start cleanly when connecting to a real PLC/Moxa device so demo data never masks real reads
             setRegisters([]);
             registersRef.current = [];
             setSelectedId(null);
+            setPacketLog([]);
+            setPollCount(0);
+            if (enterWorkspace) setView('workspace');
+            setIsPolling(false);
+            showToast(`Connected to ${profile.host}:${profile.port} (${data.latencyMs} ms)`);
+            void performReadBatch(profile, scanFc, scanAddress, scanQuantity, false);
           }
-          setPacketLog([]);
-          setPollCount(0);
-          if (enterWorkspace) setView('workspace');
-          setIsPolling(false);
-          showToast(`Connected to ${profile.host}:${profile.port} (${data.latencyMs} ms)`);
-          void performReadBatch(profile, scanFc, scanAddress, scanQuantity, false);
         }
         return true;
       } catch (err) {
@@ -600,18 +614,14 @@ export default function App() {
     [appSettings.idleCloseSec, performReadBatch, pollAllTables, scanAddress, scanFc, scanQuantity, showToast, upsertProfile]
   );
 
-  // Auto Poll timer
+  // Auto Poll timer: always poll all mapped tables (FC01/FC02/FC03/FC04) so Discrete Inputs (X0, X1), Coils, Holding & Input stay live
   useEffect(() => {
     if (!connected || !isPolling || view !== 'workspace') return;
     const timer = window.setInterval(() => {
-      if (activeProfile.mode === 'demo') {
-        void pollAllTables(activeProfile, true);
-      } else {
-        void performReadBatch(activeProfile, scanFc, scanAddress, scanQuantity, true);
-      }
+      void pollAllTables(activeProfile, true);
     }, activeProfile.pollIntervalMs);
     return () => window.clearInterval(timer);
-  }, [activeProfile, connected, isPolling, performReadBatch, pollAllTables, scanAddress, scanFc, scanQuantity, view]);
+  }, [activeProfile, connected, isPolling, pollAllTables, view]);
 
   const handleConnectFromLanding = (host: string, port: number, unitId: number, name?: string) => {
     const cleanHost = host.trim();
@@ -797,6 +807,21 @@ export default function App() {
 
       if (!data.ok) {
         setLastError(data.error ?? 'Coil write rejected');
+        appendLog([
+          {
+            requestId: data.requestId,
+            timestamp: data.timestamp || Date.now(),
+            direction: 'ERR',
+            fc: 5,
+            address: item.address,
+            quantity: 1,
+            unitId: activeProfile.unitId,
+            hex: data.rxHex || data.txHex || '',
+            summary: `FC05 @${item.address} FAILED: ${data.error ?? 'Coil write rejected'}`,
+            latencyMs: data.latencyMs,
+            isError: true,
+          },
+        ]);
         showToast(data.error ?? 'Coil write failed', 'error');
         return;
       }
@@ -1016,8 +1041,18 @@ export default function App() {
           onLaunchDemo={handleLaunchDemo}
           onDeleteProfile={(id) => {
             const target = savedProfiles.find((p) => p.id === id);
-            setSavedProfiles((prev) => prev.filter((p) => p.id !== id));
-            showToast(target ? `Deleted profile "${target.name}"` : 'Saved profile removed');
+            if (!target) return;
+            setConfirmDialog({
+              title: 'Delete Saved Profile?',
+              description: `Are you sure you want to permanently remove "${target.name}" from your saved connection profiles?`,
+              detail: `${target.host}:${target.port} · Unit ${target.unitId}`,
+              confirmLabel: 'Delete Profile',
+              variant: 'danger',
+              onConfirm: () => {
+                setSavedProfiles((prev) => prev.filter((p) => p.id !== id));
+                showToast(`Deleted profile "${target.name}"`);
+              },
+            });
           }}
         />
       ) : (
@@ -1120,9 +1155,20 @@ export default function App() {
                   setRegisters((prev) => prev.map((r) => (r.id === id ? { ...r, format } : r)));
                 }}
                 onDeleteRegister={(id) => {
-                  setRegisters((prev) => prev.filter((r) => r.id !== id));
-                  if (selectedId === id) setSelectedId(null);
-                  showToast('Register removed from watch list');
+                  const target = registers.find((r) => r.id === id);
+                  if (!target) return;
+                  setConfirmDialog({
+                    title: 'Remove Register?',
+                    description: `Are you sure you want to remove "${target.name}" from your watch list? Its current trend history will be cleared.`,
+                    detail: `${TABLE_META[target.table].label} · ${formatModbusAddress(target.table, target.address)} (offset ${target.address})`,
+                    confirmLabel: 'Remove Register',
+                    variant: 'danger',
+                    onConfirm: () => {
+                      setRegisters((prev) => prev.filter((r) => r.id !== id));
+                      if (selectedId === id) setSelectedId(null);
+                      showToast(`Removed "${target.name}" from watch list`);
+                    },
+                  });
                 }}
                 onQuickCoilToggle={(item) => void handleForceCoil(item, !item.rawValue)}
                 onOpenSettings={() => setSettingsOpen(true)}
@@ -1167,10 +1213,29 @@ export default function App() {
                 onExportJson={handleExportJson}
                 onImportJson={(f) => void handleImportJson(f)}
                 onClearLog={() => {
-                  setPacketLog([]);
-                  showToast('Bus monitor cleared');
+                  setConfirmDialog({
+                    title: 'Clear Bus Monitor?',
+                    description: 'Are you sure you want to clear all captured TX/RX frame logs from the bus monitor?',
+                    detail: `${packetLog.length} captured frame${packetLog.length === 1 ? '' : 's'}`,
+                    confirmLabel: 'Clear Logs',
+                    variant: 'danger',
+                    onConfirm: () => {
+                      setPacketLog([]);
+                      showToast('Bus monitor cleared');
+                    },
+                  });
                 }}
-                onResetDemo={() => void handleResetDemo()}
+                onResetDemo={() => {
+                  setConfirmDialog({
+                    title: 'Reset Demo PLC?',
+                    description: 'Are you sure you want to reset all simulated Demo PLC registers and trend history back to factory defaults?',
+                    confirmLabel: 'Reset Demo',
+                    variant: 'warning',
+                    onConfirm: () => {
+                      void handleResetDemo();
+                    },
+                  });
+                }}
               />
             </div>
           </div>
@@ -1268,6 +1333,8 @@ export default function App() {
           showToast('Global settings saved');
         }}
       />
+
+      <ConfirmDialog dialog={confirmDialog} onClose={() => setConfirmDialog(null)} />
 
       <Toast toast={toast} onDismiss={() => setToast(null)} />
     </div>
