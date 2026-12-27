@@ -22,6 +22,7 @@ import {
   formatModbusAddress,
   validateStrictInt,
 } from '../lib/modbusFormat';
+import { fetchJson } from '../lib/apiClient';
 
 interface DiscoveryModalProps {
   open: boolean;
@@ -149,24 +150,27 @@ export function DiscoveryModal({
         for (let addr = startRes.value; addr <= endRes.value; addr += blockSize) {
           if (abortRef.current) break;
           const qty = Math.min(blockSize, endRes.value - addr + 1);
-          const res = await fetch('/api/modbus/read', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              host: profile.host,
-              port: profile.port,
-              unitId: profile.unitId,
-              timeoutMs: Math.min(profile.timeoutMs, 1500),
-              fc,
-              address: addr,
-              quantity: qty,
-            }),
-          });
-          const data = (await res.json()) as {
+          const data = await fetchJson<{
             ok: boolean;
             values?: number[];
             latencyMs?: number;
-          };
+          }>(
+            '/api/modbus/read',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                host: profile.host,
+                port: profile.port,
+                unitId: profile.unitId,
+                timeoutMs: Math.min(profile.timeoutMs, 1500),
+                fc,
+                address: addr,
+                quantity: qty,
+              }),
+            },
+            { retryOnGatewayHtml: true }
+          );
           done += 1;
           setProgress({ done, total: totalBlocks });
 
@@ -199,24 +203,27 @@ export function DiscoveryModal({
 
         for (let addr = startRes.value; addr <= endRes.value; addr += 1) {
           if (abortRef.current) break;
-          const res = await fetch('/api/modbus/read', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              host: profile.host,
-              port: profile.port,
-              unitId: profile.unitId,
-              timeoutMs: Math.min(profile.timeoutMs, 1200),
-              fc,
-              address: addr,
-              quantity: 1,
-            }),
-          });
-          const data = (await res.json()) as {
+          const data = await fetchJson<{
             ok: boolean;
             values?: number[];
             latencyMs?: number;
-          };
+          }>(
+            '/api/modbus/read',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                host: profile.host,
+                port: profile.port,
+                unitId: profile.unitId,
+                timeoutMs: Math.min(profile.timeoutMs, 1200),
+                fc,
+                address: addr,
+                quantity: 1,
+              }),
+            },
+            { retryOnGatewayHtml: true }
+          );
           done += 1;
           setProgress({ done, total: span });
 
@@ -290,18 +297,17 @@ export function DiscoveryModal({
     setTestStates({});
 
     try {
-      const res = await fetch('/api/modbus/ai-lookup', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query, notes: aiNotes.trim() }),
-      });
-      const data = (await res.json()) as {
+      const data = await fetchJson<{
         ok: boolean;
         error?: string;
         summary?: string;
         registers?: AiSuggestedRegister[];
         sources?: AiSource[];
-      };
+      }>('/api/modbus/ai-lookup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query, notes: aiNotes.trim() }),
+      });
       if (!data.ok) {
         setAiError(data.error ?? 'AI datasheet lookup failed.');
         return;
@@ -327,25 +333,28 @@ export function DiscoveryModal({
     setTestStates((prev) => ({ ...prev, [key]: { status: 'testing' } }));
     const qty = reg.format === 'FLOAT32' || reg.format === 'UINT32' ? 2 : 1;
     try {
-      const res = await fetch('/api/modbus/read', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          host: profile.host,
-          port: profile.port,
-          unitId: profile.unitId,
-          timeoutMs: profile.timeoutMs,
-          fc: TABLE_META[reg.table].readFc,
-          address: reg.address,
-          quantity: qty,
-        }),
-      });
-      const data = (await res.json()) as {
+      const data = await fetchJson<{
         ok: boolean;
         values?: number[];
         latencyMs?: number;
         error?: string;
-      };
+      }>(
+        '/api/modbus/read',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            host: profile.host,
+            port: profile.port,
+            unitId: profile.unitId,
+            timeoutMs: profile.timeoutMs,
+            fc: TABLE_META[reg.table].readFc,
+            address: reg.address,
+            quantity: qty,
+          }),
+        },
+        { retryOnGatewayHtml: true }
+      );
       if (!data.ok || !Array.isArray(data.values) || data.values.length === 0) {
         setTestStates((prev) => ({
           ...prev,

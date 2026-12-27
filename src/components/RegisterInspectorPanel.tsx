@@ -24,6 +24,7 @@ import type {
   RegisterItem,
   ServerLogEntry,
 } from '../lib/modbusTypes';
+import { fetchJson } from '../lib/apiClient';
 import {
   TABLE_META,
   buildPreviewTxHex,
@@ -116,8 +117,9 @@ export function RegisterInspectorPanel({
   const fetchServerLogs = useCallback(async () => {
     setLoadingLogs(true);
     try {
-      const res = await fetch('/api/modbus/logs?limit=100');
-      const data = (await res.json()) as { ok: boolean; logs?: ServerLogEntry[] };
+      const data = await fetchJson<{ ok: boolean; logs?: ServerLogEntry[] }>(
+        '/api/modbus/logs?limit=100'
+      );
       if (data.ok && Array.isArray(data.logs)) {
         setServerLogs(data.logs);
       }

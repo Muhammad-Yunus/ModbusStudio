@@ -9,6 +9,7 @@ import {
   validateTargetFields,
   type TargetFieldErrors,
 } from '../lib/modbusFormat';
+import { fetchJson } from '../lib/apiClient';
 
 interface TargetConfigModalProps {
   open: boolean;
@@ -307,25 +308,28 @@ export function AddRegisterModal({
     const qty = !isBit && (format === 'FLOAT32' || format === 'UINT32') ? 2 : 1;
 
     try {
-      const res = await fetch('/api/modbus/read', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          host: activeProfile.host,
-          port: activeProfile.port,
-          unitId: activeProfile.unitId,
-          timeoutMs: activeProfile.timeoutMs,
-          fc: TABLE_META[table].readFc,
-          address: addrCheck.value,
-          quantity: qty,
-        }),
-      });
-      const data = (await res.json()) as {
+      const data = await fetchJson<{
         ok: boolean;
         values?: number[];
         latencyMs?: number;
         error?: string;
-      };
+      }>(
+        '/api/modbus/read',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            host: activeProfile.host,
+            port: activeProfile.port,
+            unitId: activeProfile.unitId,
+            timeoutMs: activeProfile.timeoutMs,
+            fc: TABLE_META[table].readFc,
+            address: addrCheck.value,
+            quantity: qty,
+          }),
+        },
+        { retryOnGatewayHtml: true }
+      );
       if (!data.ok || !Array.isArray(data.values) || data.values.length === 0) {
         setTestResult({
           status: 'err',

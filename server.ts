@@ -5,12 +5,17 @@ import net from 'net';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
-import { createServer as createViteServer } from 'vite';
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
+let cachedAi: GoogleGenAI | null = null;
+function getGenAiClient(): GoogleGenAI {
+  if (!cachedAi) {
+    cachedAi = new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
+  return cachedAi;
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1396,7 +1401,7 @@ app.post('/api/modbus/ai-lookup', async (req: Request, res: Response) => {
       .filter(Boolean)
       .join('\n');
 
-    const interaction = await ai.interactions.create({
+    const interaction = await getGenAiClient().interactions.create({
       model: 'gemini-helium',
       system_instruction:
         'You are an industrial automation engineer. Never fabricate Modbus register addresses. Use Google Search results to verify real manuals and return strictly valid JSON matching the requested schema.',
@@ -1556,10 +1561,31 @@ function shutdown() {
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
 
+// Always return JSON (never HTML) for unknown /api/* routes and Express errors
+app.all('/api/*', (req: Request, res: Response) => {
+  res.status(404).json({
+    ok: false,
+    error: `API endpoint not found: ${req.method} ${req.originalUrl}`,
+  });
+});
+
+app.use((err: Error & { status?: number; type?: string }, req: Request, res: Response, next: express.NextFunction) => {
+  if (req.path.startsWith('/api/')) {
+    const status = err.type === 'entity.parse.failed' ? 400 : err.status && err.status >= 400 ? err.status : 500;
+    res.status(status).json({
+      ok: false,
+      error: err.type === 'entity.parse.failed' ? 'Invalid JSON request body.' : err.message || 'Internal server error.',
+    });
+    return;
+  }
+  next(err);
+});
+
 // ---------- Vite Dev / Static Prod Server ----------
 async function startServer() {
   const port = Number(process.env.PORT ?? 3000);
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

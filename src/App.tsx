@@ -24,6 +24,7 @@ import {
   formatModbusAddress,
   safeCsvCell,
 } from './lib/modbusFormat';
+import { fetchJson } from './lib/apiClient';
 import { Header } from './components/Header';
 import { LandingView } from './components/LandingView';
 import { RegisterListPanel, type FilterTab } from './components/RegisterListPanel';
@@ -366,23 +367,26 @@ export default function App() {
       const table = tableMap[fc];
 
       try {
-        const res = await fetch('/api/modbus/read', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            host: profile.host,
-            port: profile.port,
-            unitId: profile.unitId,
-            timeoutMs: profile.timeoutMs,
-            maxRetries: appSettings.maxReadRetries,
-            retryDelayMs: appSettings.retryDelayMs,
-            idleCloseMs: appSettings.idleCloseSec * 1000,
-            fc,
-            address,
-            quantity,
-          }),
-        });
-        const data = (await res.json()) as ModbusReadResponse;
+        const data = await fetchJson<ModbusReadResponse>(
+          '/api/modbus/read',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              host: profile.host,
+              port: profile.port,
+              unitId: profile.unitId,
+              timeoutMs: profile.timeoutMs,
+              maxRetries: appSettings.maxReadRetries,
+              retryDelayMs: appSettings.retryDelayMs,
+              idleCloseMs: appSettings.idleCloseSec * 1000,
+              fc,
+              address,
+              quantity,
+            }),
+          },
+          { retryOnGatewayHtml: true }
+        );
         setLastLatencyMs(data.latencyMs ?? null);
 
         if (!data.ok) {
@@ -521,18 +525,21 @@ export default function App() {
       setConnectionError(null);
       setConnectionHint(null);
       try {
-        const res = await fetch('/api/modbus/connect', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            host: profile.host,
-            port: profile.port,
-            unitId: profile.unitId,
-            timeoutMs: profile.timeoutMs,
-            idleCloseMs: appSettings.idleCloseSec * 1000,
-          }),
-        });
-        const data = (await res.json()) as ModbusConnectResponse;
+        const data = await fetchJson<ModbusConnectResponse>(
+          '/api/modbus/connect',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              host: profile.host,
+              port: profile.port,
+              unitId: profile.unitId,
+              timeoutMs: profile.timeoutMs,
+              idleCloseMs: appSettings.idleCloseSec * 1000,
+            }),
+          },
+          { retryOnGatewayHtml: true }
+        );
         if (!data.ok) {
           setConnected(false);
           setConnectionError(data.error ?? 'Failed to connect to target.');
@@ -674,7 +681,7 @@ export default function App() {
     const fc: 6 | 16 = overrideFc === 16 || words.length > 1 ? 16 : 6;
 
     try {
-      const res = await fetch('/api/modbus/write', {
+      const data = await fetchJson<ModbusWriteResponse>('/api/modbus/write', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -688,7 +695,6 @@ export default function App() {
           values: words,
         }),
       });
-      const data = (await res.json()) as ModbusWriteResponse;
       setLastLatencyMs(data.latencyMs ?? null);
 
       if (!data.ok) {
@@ -771,7 +777,7 @@ export default function App() {
 
   const handleForceCoil = async (item: RegisterItem, on: boolean) => {
     try {
-      const res = await fetch('/api/modbus/write', {
+      const data = await fetchJson<ModbusWriteResponse>('/api/modbus/write', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -785,7 +791,6 @@ export default function App() {
           value: on ? 1 : 0,
         }),
       });
-      const data = (await res.json()) as ModbusWriteResponse;
       setLastLatencyMs(data.latencyMs ?? null);
 
       if (!data.ok) {

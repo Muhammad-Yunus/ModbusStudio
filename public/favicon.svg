@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Modbus Studio">
+  <!-- Hard neobrutalist offset shadow -->
+  <rect x="6" y="7" width="53" height="53" rx="14" fill="#111111" />
+
+  <!-- Sky-blue rounded sticker base matching the logo banner -->
+  <rect x="3" y="3" width="53" height="53" rx="14" fill="#e2edff" stroke="#111111" stroke-width="3.2" />
+
+  <!-- Subtle bottom accent strip in brand colors (pink / orange / yellow / mint) -->
+  <g transform="translate(10, 48)">
+    <rect x="0" y="0" width="9" height="4.2" rx="2.1" fill="#ffcf33" stroke="#111111" stroke-width="1.2" />
+    <rect x="11" y="0" width="9" height="4.2" rx="2.1" fill="#ff6b9e" stroke="#111111" stroke-width="1.2" />
+    <rect x="22" y="0" width="9" height="4.2" rx="2.1" fill="#ff9642" stroke="#111111" stroke-width="1.2" />
+    <rect x="33" y="0" width="8" height="4.2" rx="2.1" fill="#4ade80" stroke="#111111" stroke-width="1.2" />
+  </g>
+
+  <!-- Bold geometric "M" sticker (pure path, zero font dependency) -->
+  <g transform="translate(29.5, 29) rotate(-6)">
+    <!-- White outer sticker cutout -->
+    <path
+      d="M-19 14 L-19 -15 L-9 -15 L0 -1 L9 -15 L19 -15 L19 14 L10.5 14 L10.5 -2.5 L2.2 10 L-2.2 10 L-10.5 -2.5 L-10.5 14 Z"
+      fill="#ffffff"
+      stroke="#ffffff"
+      stroke-width="8"
+      stroke-linejoin="round"
+    />
+    <!-- Hard offset shadow behind letter -->
+    <path
+      d="M-17 16 L-17 -13 L-7 -13 L2 1 L11 -13 L21 -13 L21 16 L12.5 16 L12.5 -0.5 L4.2 12 L-0.2 12 L-8.5 -0.5 L-8.5 16 Z"
+      fill="#111111"
+      opacity="0.9"
+      stroke-linejoin="round"
+    />
+    <!-- Royal cobalt fill with crisp ink outline -->
+    <path
+      d="M-19 14 L-19 -15 L-9 -15 L0 -1 L9 -15 L19 -15 L19 14 L10.5 14 L10.5 -2.5 L2.2 10 L-2.2 10 L-10.5 -2.5 L-10.5 14 Z"
+      fill="#315eff"
+      stroke="#111111"
+      stroke-width="2.8"
+      stroke-linejoin="round"
+    />
+  </g>
+
+  <!-- Mini PLC chip badge from the top of the Modbus Studio logo -->
+  <g transform="translate(42, 4) rotate(8)">
+    <rect x="1.5" y="2" width="16" height="15" rx="4" fill="#111111" />
+    <rect x="0" y="0" width="16" height="15" rx="4" fill="#1d2433" stroke="#ffffff" stroke-width="2.2" />
+    <rect x="0" y="0" width="16" height="15" rx="4" fill="none" stroke="#111111" stroke-width="1.4" />
+    <rect x="4" y="3.5" width="8" height="8" rx="1.6" fill="#4f83ff" />
+    <rect x="6.2" y="5.7" width="3.6" height="3.6" rx="0.8" fill="#ffcf33" />
+  </g>
+</svg>
