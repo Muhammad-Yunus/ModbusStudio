@@ -6,6 +6,7 @@ import {
   Settings2,
   Square,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import type {
   ByteOrder,
@@ -42,6 +43,7 @@ interface RegisterListPanelProps {
   onQuickCoilToggle: (item: RegisterItem) => void;
   onOpenSettings: () => void;
   onOpenDiscover: () => void;
+  onOpenImport: () => void;
   onScanFcChange: (fc: 1 | 2 | 3 | 4) => void;
   onScanAddressChange: (addr: number) => void;
   onScanQuantityChange: (qty: number) => void;
@@ -81,6 +83,7 @@ export function RegisterListPanel({
   onQuickCoilToggle,
   onOpenSettings,
   onOpenDiscover,
+  onOpenImport,
   onScanFcChange,
   onScanAddressChange,
   onScanQuantityChange,
@@ -143,6 +146,15 @@ export function RegisterListPanel({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenImport}
+            title="Import locked PLC emulator JSON profile"
+            className="ms-btn ms-btn-surface h-8 inline-flex items-center gap-1.5 px-2.5 text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            <span>Import</span>
+          </button>
           <button
             type="button"
             onClick={onOpenDiscover}

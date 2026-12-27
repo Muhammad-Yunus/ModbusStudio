@@ -31,6 +31,7 @@ import { RegisterListPanel, type FilterTab } from './components/RegisterListPane
 import { RegisterInspectorPanel, type InspectorTab } from './components/RegisterInspectorPanel';
 import { AddRegisterModal, TargetConfigModal } from './components/Modals';
 import { DiscoveryModal } from './components/DiscoveryModal';
+import { ImportProfileModal } from './components/ImportProfileModal';
 import { SettingsModal } from './components/SettingsModal';
 import { Toast, type ToastMessage } from './components/Toast';
 
@@ -269,6 +270,7 @@ export default function App() {
   const [appSettingsOpen, setAppSettingsOpen] = useState(false);
   const [addRegOpen, setAddRegOpen] = useState(false);
   const [discoverOpen, setDiscoverOpen] = useState(false);
+  const [importProfileOpen, setImportProfileOpen] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const toastTimer = useRef<number | null>(null);
   const pollBusyRef = useRef(false);
@@ -908,7 +910,14 @@ export default function App() {
   const handleImportJson = async (file: File) => {
     try {
       const text = await file.text();
-      const parsed = JSON.parse(text) as { registers?: Partial<RegisterItem>[]; profile?: ConnectionProfile };
+      const rawParsed = JSON.parse(text) as unknown;
+      if (Array.isArray(rawParsed)) {
+        // Redirect locked PLC emulator JSON arrays to the strict preview & mapping modal
+        setImportProfileOpen(true);
+        showToast('Use the Import Profile modal to validate & map this PLC JSON.');
+        return;
+      }
+      const parsed = rawParsed as { registers?: Partial<RegisterItem>[]; profile?: ConnectionProfile };
       if (!Array.isArray(parsed.registers)) {
         showToast('Invalid JSON map: missing registers array', 'error');
         return;
@@ -1118,6 +1127,7 @@ export default function App() {
                 onQuickCoilToggle={(item) => void handleForceCoil(item, !item.rawValue)}
                 onOpenSettings={() => setSettingsOpen(true)}
                 onOpenDiscover={() => setDiscoverOpen(true)}
+                onOpenImport={() => setImportProfileOpen(true)}
                 onScanFcChange={setScanFc}
                 onScanAddressChange={setScanAddress}
                 onScanQuantityChange={setScanQuantity}
@@ -1217,6 +1227,30 @@ export default function App() {
             setSelectedId(newRegs[0].id);
             setInspectorTab('inspect');
             showToast(`Added ${newRegs.length} discovered register${newRegs.length > 1 ? 's' : ''}`);
+          }
+        }}
+      />
+
+      <ImportProfileModal
+        open={importProfileOpen}
+        connected={connected}
+        existingRegisters={registers}
+        onClose={() => setImportProfileOpen(false)}
+        onApply={(result, syncAfter, plcLabel) => {
+          setRegisters(result.registers);
+          registersRef.current = result.registers;
+          if (result.registers.length > 0) {
+            setSelectedId(result.registers[0].id);
+            setInspectorTab('inspect');
+          } else {
+            setSelectedId(null);
+          }
+          const parts: string[] = [];
+          if (result.relabeledCount > 0) parts.push(`${result.relabeledCount} relabeled`);
+          if (result.addedCount > 0) parts.push(`${result.addedCount} added`);
+          showToast(`Imported ${plcLabel} (${parts.join(', ') || `${result.registers.length} loaded`})`);
+          if (syncAfter && connected) {
+            void pollAllTables(activeProfile, true);
           }
         }}
       />
