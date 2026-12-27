@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   ArrowLeft,
   FileJson,
@@ -44,7 +44,14 @@ export function LandingView({
   const [host, setHost] = useState(appSettings.defaultHost);
   const [port, setPort] = useState(String(appSettings.defaultPort));
   const [unitId, setUnitId] = useState(String(appSettings.defaultUnitId));
+  const dirtyRef = useRef({ host: false, port: false, unitId: false });
   const [formErrors, setFormErrors] = useState<TargetFieldErrors>({});
+
+  useEffect(() => {
+    if (!dirtyRef.current.host) setHost(appSettings.defaultHost);
+    if (!dirtyRef.current.port) setPort(String(appSettings.defaultPort));
+    if (!dirtyRef.current.unitId) setUnitId(String(appSettings.defaultUnitId));
+  }, [appSettings.defaultHost, appSettings.defaultPort, appSettings.defaultUnitId]);
 
   const [showProfiles, setShowProfiles] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
@@ -196,6 +203,7 @@ export function LandingView({
                   value={host}
                   aria-invalid={Boolean(formErrors.host)}
                   onChange={(e) => {
+                    dirtyRef.current.host = true;
                     setHost(e.target.value);
                     if (formErrors.host) setFormErrors((prev) => ({ ...prev, host: undefined }));
                   }}
@@ -216,6 +224,7 @@ export function LandingView({
                   value={port}
                   aria-invalid={Boolean(formErrors.port)}
                   onChange={(e) => {
+                    dirtyRef.current.port = true;
                     setPort(e.target.value);
                     if (formErrors.port) setFormErrors((prev) => ({ ...prev, port: undefined }));
                   }}
@@ -236,6 +245,7 @@ export function LandingView({
                   value={unitId}
                   aria-invalid={Boolean(formErrors.unitId)}
                   onChange={(e) => {
+                    dirtyRef.current.unitId = true;
                     setUnitId(e.target.value);
                     if (formErrors.unitId) setFormErrors((prev) => ({ ...prev, unitId: undefined }));
                   }}

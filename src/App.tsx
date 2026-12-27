@@ -30,6 +30,14 @@ import {
   safeCsvCell,
 } from './lib/modbusFormat';
 import { fetchJson } from './lib/apiClient';
+import {
+  deleteProfileFromBackend,
+  fetchBootstrapState,
+  fetchProfileRegistersFromBackend,
+  saveProfileRegistersToBackend,
+  saveSettingsToBackend,
+  upsertProfileToBackend,
+} from './lib/storageApi';
 import { Header } from './components/Header';
 import { LandingView } from './components/LandingView';
 import { RegisterListPanel, type FilterTab } from './components/RegisterListPanel';
@@ -41,84 +49,23 @@ import { SettingsModal } from './components/SettingsModal';
 import { ConfirmDialog, type ConfirmDialogState } from './components/ConfirmDialog';
 import { Toast, type ToastMessage } from './components/Toast';
 
-const STORAGE_KEYS = {
-  dark: 'modbus_studio_dark',
-  profiles: 'modbus_studio_profiles',
-  maps: 'modbus_studio_maps_v1',
-  settings: 'modbus_studio_settings_v1',
-};
-
-const VALID_BYTE_ORDERS: ByteOrder[] = ['AB CD', 'CD AB', 'BA DC', 'DC BA'];
-const VALID_SCAN_FCS: Array<1 | 2 | 3 | 4> = [1, 2, 3, 4];
-
-function clampInt(val: unknown, fallback: number, min: number, max: number): number {
-  const num = Number(val);
-  if (!Number.isFinite(num) || !Number.isInteger(num)) return fallback;
-  return Math.min(max, Math.max(min, num));
-}
-
-function loadAppSettings(): AppSettings {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEYS.settings);
-    if (!raw) return DEFAULT_APP_SETTINGS;
-    const p = JSON.parse(raw) as Partial<AppSettings>;
-    const defaultHost =
-      typeof p.defaultHost === 'string' && p.defaultHost.trim().length > 0
-        ? p.defaultHost.trim()
-        : DEFAULT_APP_SETTINGS.defaultHost;
-    const defaultByteOrder = VALID_BYTE_ORDERS.includes(p.defaultByteOrder as ByteOrder)
-      ? (p.defaultByteOrder as ByteOrder)
-      : DEFAULT_APP_SETTINGS.defaultByteOrder;
-    const defaultScanFc = VALID_SCAN_FCS.includes(p.defaultScanFc as 1 | 2 | 3 | 4)
-      ? (p.defaultScanFc as 1 | 2 | 3 | 4)
-      : DEFAULT_APP_SETTINGS.defaultScanFc;
-
-    return {
-      defaultHost,
-      defaultPort: clampInt(p.defaultPort, DEFAULT_APP_SETTINGS.defaultPort, 1, 65535),
-      defaultUnitId: clampInt(p.defaultUnitId, DEFAULT_APP_SETTINGS.defaultUnitId, 0, 247),
-      connectionTimeoutMs: clampInt(
-        p.connectionTimeoutMs,
-        DEFAULT_APP_SETTINGS.connectionTimeoutMs,
-        300,
-        10000
-      ),
-      defaultPollIntervalMs: clampInt(
-        p.defaultPollIntervalMs,
-        DEFAULT_APP_SETTINGS.defaultPollIntervalMs,
-        250,
-        10000
-      ),
-      maxReadRetries: clampInt(
-        p.maxReadRetries,
-        DEFAULT_APP_SETTINGS.maxReadRetries,
-        0,
-        5
-      ),
-      retryDelayMs: clampInt(
-        p.retryDelayMs,
-        DEFAULT_APP_SETTINGS.retryDelayMs,
-        0,
-        3000
-      ),
-      idleCloseSec: clampInt(
-        p.idleCloseSec,
-        DEFAULT_APP_SETTINGS.idleCloseSec,
-        10,
-        600
-      ),
-      defaultScanFc,
-      defaultScanQty: clampInt(
-        p.defaultScanQty,
-        DEFAULT_APP_SETTINGS.defaultScanQty,
-        1,
-        125
-      ),
-      defaultByteOrder,
-    };
-  } catch {
-    return DEFAULT_APP_SETTINGS;
-  }
+function computeRegistersMetaSig(regs: RegisterItem[]): string {
+  return JSON.stringify(
+    regs.map((r) => [
+      r.id,
+      r.table,
+      r.address,
+      r.name,
+      r.description ?? '',
+      r.unit ?? '',
+      r.scale ?? 1,
+      r.format,
+      r.min ?? null,
+      r.max ?? null,
+      Boolean(r.autoMapped),
+      r.aliases ?? [],
+    ])
+  );
 }
 
 interface ReadChunk {
@@ -173,81 +120,11 @@ function buildReadChunks(registers: RegisterItem[]): ReadChunk[] {
   return chunks;
 }
 
-function loadSavedMaps(): Record<string, RegisterItem[]> {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEYS.maps);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, Partial<RegisterItem>[]>;
-    const normalized: Record<string, RegisterItem[]> = {};
-    for (const [key, list] of Object.entries(parsed)) {
-      if (!Array.isArray(list)) continue;
-      normalized[key] = list
-        .filter((r) => r && r.table && typeof r.address === 'number')
-        .map((r, i) => ({
-          id: r.id || `${r.table}-${r.address}-${i}`,
-          table: r.table as RegisterTable,
-          address: Number(r.address) || 0,
-          name: r.name || `Reg_${r.address}`,
-          description: r.description || '',
-          unit: r.unit,
-          scale: r.scale ?? 1,
-          format: (r.format as DataFormat) || 'UINT16',
-          access: TABLE_META[r.table as RegisterTable]?.access || 'RO',
-          rawValue: Number(r.rawValue) || 0,
-          wordHigh: r.wordHigh,
-          hasValue: Boolean(r.hasValue),
-          samples: Array.isArray(r.samples) ? r.samples : [],
-          min: r.min,
-          max: r.max,
-          updatedAt: typeof r.updatedAt === 'number' ? r.updatedAt : null,
-          autoMapped: r.autoMapped,
-          aliases: Array.isArray(r.aliases) ? r.aliases : [],
-        }));
-    }
-    return normalized;
-  } catch {
-    return {};
-  }
-}
-
-function saveProfileMap(profileId: string, regs: RegisterItem[]) {
-  try {
-    const all = loadSavedMaps();
-    all[profileId] = regs.map(({ samples, ...rest }) => ({
-      ...rest,
-      samples: samples.slice(-30),
-    }));
-    localStorage.setItem(STORAGE_KEYS.maps, JSON.stringify(all));
-  } catch {
-    // Ignore quota errors
-  }
-}
-
-function loadInitialDark(): boolean {
-  try {
-    return localStorage.getItem(STORAGE_KEYS.dark) === '1';
-  } catch {
-    return false;
-  }
-}
-
-function loadSavedProfiles(): ConnectionProfile[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEYS.profiles);
-    if (!raw) return DEFAULT_SAVED_PROFILES;
-    const parsed = JSON.parse(raw) as ConnectionProfile[];
-    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-  } catch {
-    // Ignore storage errors
-  }
-  return DEFAULT_SAVED_PROFILES;
-}
-
 export default function App() {
   const [view, setView] = useState<'landing' | 'workspace'>('landing');
-  const [darkMode, setDarkMode] = useState<boolean>(loadInitialDark);
-  const [appSettings, setAppSettings] = useState<AppSettings>(loadAppSettings);
-  const [savedProfiles, setSavedProfiles] = useState<ConnectionProfile[]>(loadSavedProfiles);
+  const [darkMode, setDarkMode] = useState<boolean>(false);
+  const [appSettings, setAppSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
+  const [savedProfiles, setSavedProfiles] = useState<ConnectionProfile[]>(DEFAULT_SAVED_PROFILES);
   const [activeProfile, setActiveProfile] = useState<ConnectionProfile>(DEMO_PROFILE);
   const [connected, setConnected] = useState(false);
   const [connecting, setConnecting] = useState(false);
@@ -259,12 +136,12 @@ export default function App() {
   const [listTab, setListTab] = useState<FilterTab>('all');
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('inspect');
   const [searchQuery, setSearchQuery] = useState('');
-  const [byteOrder, setByteOrder] = useState<ByteOrder>(() => loadAppSettings().defaultByteOrder);
+  const [byteOrder, setByteOrder] = useState<ByteOrder>(DEFAULT_APP_SETTINGS.defaultByteOrder);
 
   // QModMaster scan controls
-  const [scanFc, setScanFc] = useState<1 | 2 | 3 | 4>(() => loadAppSettings().defaultScanFc);
+  const [scanFc, setScanFc] = useState<1 | 2 | 3 | 4>(DEFAULT_APP_SETTINGS.defaultScanFc);
   const [scanAddress, setScanAddress] = useState(0);
-  const [scanQuantity, setScanQuantity] = useState<number>(() => loadAppSettings().defaultScanQty);
+  const [scanQuantity, setScanQuantity] = useState<number>(DEFAULT_APP_SETTINGS.defaultScanQty);
   const [isPolling, setIsPolling] = useState(false);
   const [isReading, setIsReading] = useState(false);
   const [pollCount, setPollCount] = useState(0);
@@ -286,39 +163,61 @@ export default function App() {
   const activePollSessionRef = useRef<string | null>(null);
   const lastPollSeqRef = useRef(0);
   const lastChunksSigRef = useRef('');
+  const lastSavedMetaSigRef = useRef('');
+  const storageSaveTimerRef = useRef<number | null>(null);
+  const hydratedRef = useRef(false);
 
+  // Persist register configuration/metadata changes (never live polling RX samples) to backend SQLite
   useEffect(() => {
     registersRef.current = registers;
-    if (view === 'workspace') {
-      saveProfileMap(activeProfile.id, registers);
-    }
-  }, [registers, activeProfile.id, view]);
+    if (view !== 'workspace' || activeProfile.mode !== 'tcp') return;
+    const sig = computeRegistersMetaSig(registers);
+    if (sig === lastSavedMetaSigRef.current) return;
+    if (storageSaveTimerRef.current) window.clearTimeout(storageSaveTimerRef.current);
+    const targetProfileId = activeProfile.id;
+    storageSaveTimerRef.current = window.setTimeout(() => {
+      storageSaveTimerRef.current = null;
+      lastSavedMetaSigRef.current = sig;
+      void saveProfileRegistersToBackend(targetProfileId, registersRef.current).catch((err) => {
+        console.error('Failed to persist register map to backend SQLite:', err);
+      });
+    }, 300);
+    return () => {
+      if (storageSaveTimerRef.current) {
+        window.clearTimeout(storageSaveTimerRef.current);
+        storageSaveTimerRef.current = null;
+      }
+    };
+  }, [registers, activeProfile.id, activeProfile.mode, view]);
+
+  // Hydrate settings, darkMode, and saved profiles from backend SQLite on startup
+  useEffect(() => {
+    let active = true;
+    void fetchBootstrapState()
+      .then((data) => {
+        if (!active || !data.ok) return;
+        hydratedRef.current = true;
+        setAppSettings(data.settings);
+        setDarkMode(data.darkMode);
+        setByteOrder(data.settings.defaultByteOrder);
+        setScanFc(data.settings.defaultScanFc);
+        setScanQuantity(data.settings.defaultScanQty);
+        if (Array.isArray(data.profiles) && data.profiles.length > 0) {
+          setSavedProfiles(data.profiles);
+        }
+      })
+      .catch((err) => {
+        console.error('Failed to hydrate app state from backend SQLite:', err);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Sync Tailwind v4 .dark class on <html>
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
-    try {
-      localStorage.setItem(STORAGE_KEYS.dark, darkMode ? '1' : '0');
-    } catch {
-      // Ignore storage errors
-    }
   }, [darkMode]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEYS.profiles, JSON.stringify(savedProfiles));
-    } catch {
-      // Ignore storage errors
-    }
-  }, [savedProfiles]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEYS.settings, JSON.stringify(appSettings));
-    } catch {
-      // Ignore storage errors
-    }
-  }, [appSettings]);
 
   const showToast = useCallback((text: string, tone: 'success' | 'error' = 'success') => {
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
@@ -336,32 +235,40 @@ export default function App() {
     });
   }, []);
 
-  const upsertProfile = useCallback((profile: ConnectionProfile) => {
+  const upsertProfile = useCallback(async (profile: ConnectionProfile): Promise<ConnectionProfile> => {
+    let canonical = profile;
+    try {
+      canonical = await upsertProfileToBackend(profile);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to save profile to backend.';
+      showToast(msg, 'error');
+    }
     setSavedProfiles((prev) => {
-      const idxById = prev.findIndex((p) => p.id === profile.id);
+      const idxById = prev.findIndex((p) => p.id === canonical.id);
       if (idxById >= 0) {
         const copy = [...prev];
-        copy[idxById] = profile;
+        copy[idxById] = canonical;
         return copy;
       }
       const idxByAddr =
-        profile.mode === 'tcp'
+        canonical.mode === 'tcp'
           ? prev.findIndex(
               (p) =>
                 p.mode === 'tcp' &&
-                p.host === profile.host &&
-                p.port === profile.port &&
-                p.unitId === profile.unitId
+                p.host === canonical.host &&
+                p.port === canonical.port &&
+                p.unitId === canonical.unitId
             )
           : -1;
       if (idxByAddr >= 0) {
         const copy = [...prev];
-        copy[idxByAddr] = { ...prev[idxByAddr], ...profile, id: prev[idxByAddr].id };
+        copy[idxByAddr] = { ...prev[idxByAddr], ...canonical, id: prev[idxByAddr].id };
         return copy;
       }
-      return [profile, ...prev].slice(0, 30);
+      return [canonical, ...prev].slice(0, 100);
     });
-  }, []);
+    return canonical;
+  }, [showToast]);
 
   const performReadBatch = useCallback(
     async (
@@ -567,14 +474,15 @@ export default function App() {
           return false;
         }
 
-        setActiveProfile(profile);
-        upsertProfile(profile);
+        const savedProfile = await upsertProfile(profile);
+        setActiveProfile(savedProfile);
         setConnected(true);
         setLastLatencyMs(data.latencyMs);
         setLastError(null);
 
-        if (profile.mode === 'demo') {
+        if (savedProfile.mode === 'demo') {
           const demoRegs = createDemoRegisters();
+          lastSavedMetaSigRef.current = computeRegistersMetaSig(demoRegs);
           setRegisters(demoRegs);
           registersRef.current = demoRegs;
           setSelectedId(demoRegs[0].id);
@@ -582,11 +490,17 @@ export default function App() {
           setPollCount(0);
           setIsPolling(true);
           if (enterWorkspace) setView('workspace');
-          showToast(`${profile.name} demo loaded (${demoRegs.length} registers)`);
-          void pollAllTables(profile, true);
+          showToast(`${savedProfile.name} demo loaded (${demoRegs.length} registers)`);
+          void pollAllTables(savedProfile, true);
         } else {
-          const savedMap = loadSavedMaps()[profile.id];
-          if (savedMap && savedMap.length > 0) {
+          let savedMap: RegisterItem[] = [];
+          try {
+            savedMap = await fetchProfileRegistersFromBackend(savedProfile.id);
+          } catch (err) {
+            console.error('Failed to load profile registers from backend SQLite:', err);
+          }
+          lastSavedMetaSigRef.current = computeRegistersMetaSig(savedMap);
+          if (savedMap.length > 0) {
             setRegisters(savedMap);
             registersRef.current = savedMap;
             setSelectedId(savedMap[0].id);
@@ -594,8 +508,8 @@ export default function App() {
             setPollCount(0);
             if (enterWorkspace) setView('workspace');
             setIsPolling(false);
-            showToast(`Connected to ${profile.host}:${profile.port} (${data.latencyMs} ms)`);
-            void pollAllTables(profile, true);
+            showToast(`Connected to ${savedProfile.host}:${savedProfile.port} (${data.latencyMs} ms)`);
+            void pollAllTables(savedProfile, true);
           } else {
             // Start cleanly when connecting to a real PLC/Moxa device so demo data never masks real reads
             setRegisters([]);
@@ -605,8 +519,8 @@ export default function App() {
             setPollCount(0);
             if (enterWorkspace) setView('workspace');
             setIsPolling(false);
-            showToast(`Connected to ${profile.host}:${profile.port} (${data.latencyMs} ms)`);
-            void performReadBatch(profile, scanFc, scanAddress, scanQuantity, false);
+            showToast(`Connected to ${savedProfile.host}:${savedProfile.port} (${data.latencyMs} ms)`);
+            void performReadBatch(savedProfile, scanFc, scanAddress, scanQuantity, false);
           }
         }
         return true;
@@ -1352,7 +1266,15 @@ export default function App() {
         darkMode={darkMode}
         connected={connected}
         connecting={connecting}
-        onToggleDark={() => setDarkMode((d) => !d)}
+        onToggleDark={() => {
+          setDarkMode((prev) => {
+            const next = !prev;
+            void saveSettingsToBackend({ darkMode: next }).catch((err) => {
+              console.error('Failed to persist theme to backend SQLite:', err);
+            });
+            return next;
+          });
+        }}
         onGoHome={() => {
           setIsPolling(false);
           setView('landing');
@@ -1379,8 +1301,9 @@ export default function App() {
             void connectProfile(profile, true);
           }}
           onSaveProfile={(profile, isEdit) => {
-            upsertProfile(profile);
-            showToast(isEdit ? `Updated profile "${profile.name}"` : `Saved profile "${profile.name}"`);
+            void upsertProfile(profile).then((saved) => {
+              showToast(isEdit ? `Updated profile "${saved.name}"` : `Saved profile "${saved.name}"`);
+            });
           }}
           onLaunchDemo={handleLaunchDemo}
           onDeleteProfile={(id) => {
@@ -1393,8 +1316,15 @@ export default function App() {
               confirmLabel: 'Delete Profile',
               variant: 'danger',
               onConfirm: () => {
-                setSavedProfiles((prev) => prev.filter((p) => p.id !== id));
-                showToast(`Deleted profile "${target.name}"`);
+                void deleteProfileFromBackend(id)
+                  .then(() => {
+                    setSavedProfiles((prev) => prev.filter((p) => p.id !== id));
+                    showToast(`Deleted profile "${target.name}"`);
+                  })
+                  .catch((err) => {
+                    const msg = err instanceof Error ? err.message : 'Failed to delete profile.';
+                    showToast(msg, 'error');
+                  });
               },
             });
           }}
@@ -1669,12 +1599,19 @@ export default function App() {
         settings={appSettings}
         onClose={() => setAppSettingsOpen(false)}
         onSave={(next) => {
-          setAppSettings(next);
-          setByteOrder(next.defaultByteOrder);
-          setScanFc(next.defaultScanFc);
-          setScanQuantity(next.defaultScanQty);
-          setAppSettingsOpen(false);
-          showToast('Global settings saved');
+          void saveSettingsToBackend(next)
+            .then((saved) => {
+              setAppSettings(saved.settings);
+              setByteOrder(saved.settings.defaultByteOrder);
+              setScanFc(saved.settings.defaultScanFc);
+              setScanQuantity(saved.settings.defaultScanQty);
+              setAppSettingsOpen(false);
+              showToast('Global settings saved to database');
+            })
+            .catch((err) => {
+              const msg = err instanceof Error ? err.message : 'Failed to save settings.';
+              showToast(msg, 'error');
+            });
         }}
       />
 

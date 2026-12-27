@@ -5,6 +5,19 @@ import net from 'net';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
+import { closeDb, dbFilePath } from './src/db/index';
+import {
+  deleteProfile,
+  getBootstrapState,
+  getProfileRegisters,
+  getSettingsState,
+  listProfiles,
+  replaceProfileRegisters,
+  updateSettingsState,
+  upsertProfile,
+  validateProfilePayload,
+  validateRegistersPayload,
+} from './src/db/store';
 
 let cachedAi: GoogleGenAI | null = null;
 function getGenAiClient(): GoogleGenAI {
@@ -21,7 +34,15 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-app.use(express.json({ limit: '256kb' }));
+const defaultJsonParser = express.json({ limit: '256kb' });
+const registerMapJsonParser = express.json({ limit: '2mb' });
+app.use((req, res, next) => {
+  if (req.method === 'PUT' && /^\/api\/storage\/profiles\/[^/]+\/registers$/.test(req.path)) {
+    registerMapJsonParser(req, res, next);
+    return;
+  }
+  defaultJsonParser(req, res, next);
+});
 
 // ---------- Structured Runtime Logger & Ring Buffer ----------
 type LogLevel = 'INFO' | 'WARN' | 'ERROR';
@@ -2237,7 +2258,150 @@ app.get('/api/modbus/poll/stream', (req: Request, res: Response) => {
   });
 });
 
-// Graceful shutdown stops all background pollers and releases all active PLC sockets
+// ---------- Persistent Backend Storage (SQLite + Drizzle ORM) ----------
+app.get('/api/storage/bootstrap', (_req: Request, res: Response) => {
+  try {
+    const state = getBootstrapState();
+    res.json({ ok: true, ...state });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to load application state.';
+    logEvent({ level: 'ERROR', event: 'storage.bootstrap_failed', message: msg });
+    res.status(500).json({ ok: false, error: msg });
+  }
+});
+
+app.get('/api/storage/settings', (_req: Request, res: Response) => {
+  try {
+    const state = getSettingsState();
+    res.json({ ok: true, ...state });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to read settings.';
+    logEvent({ level: 'ERROR', event: 'storage.settings_read_failed', message: msg });
+    res.status(500).json({ ok: false, error: msg });
+  }
+});
+
+app.put('/api/storage/settings', (req: Request, res: Response) => {
+  try {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      res.status(400).json({ ok: false, error: 'Settings payload must be a JSON object.' });
+      return;
+    }
+    const state = updateSettingsState(req.body as Record<string, unknown>);
+    logEvent({ level: 'INFO', event: 'storage.settings_updated', message: 'Global settings saved to SQLite' });
+    res.json({ ok: true, ...state });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to update settings.';
+    logEvent({ level: 'ERROR', event: 'storage.settings_write_failed', message: msg });
+    res.status(500).json({ ok: false, error: msg });
+  }
+});
+
+app.get('/api/storage/profiles', (_req: Request, res: Response) => {
+  try {
+    res.json({ ok: true, profiles: listProfiles() });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to list profiles.';
+    logEvent({ level: 'ERROR', event: 'storage.profiles_read_failed', message: msg });
+    res.status(500).json({ ok: false, error: msg });
+  }
+});
+
+app.put('/api/storage/profiles/:id', (req: Request, res: Response) => {
+  try {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      res.status(400).json({ ok: false, error: 'Profile payload must be a JSON object.' });
+      return;
+    }
+    const profileId = String(req.params.id ?? '');
+    const check = validateProfilePayload(profileId, req.body as Record<string, unknown>);
+    if (!check.ok) {
+      res.status(400).json({ ok: false, error: check.error });
+      return;
+    }
+    const saved = upsertProfile(check.value);
+    logEvent({
+      level: 'INFO',
+      event: 'storage.profile_saved',
+      target: saved.mode === 'demo' ? saved.host : `${saved.host}:${saved.port}`,
+      unitId: saved.unitId,
+      message: `Saved profile "${saved.name}" to SQLite`,
+    });
+    res.json({ ok: true, profile: saved });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to save profile.';
+    logEvent({ level: 'ERROR', event: 'storage.profile_write_failed', message: msg });
+    res.status(500).json({ ok: false, error: msg });
+  }
+});
+
+app.delete('/api/storage/profiles/:id', (req: Request, res: Response) => {
+  try {
+    const profileId = String(req.params.id ?? '').trim();
+    if (!profileId || !/^[a-zA-Z0-9._:-]+$/.test(profileId)) {
+      res.status(400).json({ ok: false, error: 'Invalid profile ID.' });
+      return;
+    }
+    const deleted = deleteProfile(profileId);
+    logEvent({
+      level: 'INFO',
+      event: 'storage.profile_deleted',
+      message: `Deleted profile "${profileId}" from SQLite (deleted=${deleted})`,
+    });
+    res.json({ ok: true, deleted });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to delete profile.';
+    logEvent({ level: 'ERROR', event: 'storage.profile_delete_failed', message: msg });
+    res.status(500).json({ ok: false, error: msg });
+  }
+});
+
+app.get('/api/storage/profiles/:id/registers', (req: Request, res: Response) => {
+  try {
+    const profileId = String(req.params.id ?? '').trim();
+    if (!profileId || !/^[a-zA-Z0-9._:-]+$/.test(profileId)) {
+      res.status(400).json({ ok: false, error: 'Invalid profile ID.' });
+      return;
+    }
+    res.json({ ok: true, registers: getProfileRegisters(profileId) });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to load profile registers.';
+    logEvent({ level: 'ERROR', event: 'storage.registers_read_failed', message: msg });
+    res.status(500).json({ ok: false, error: msg });
+  }
+});
+
+app.put('/api/storage/profiles/:id/registers', (req: Request, res: Response) => {
+  try {
+    const profileId = String(req.params.id ?? '').trim();
+    if (!profileId || !/^[a-zA-Z0-9._:-]+$/.test(profileId)) {
+      res.status(400).json({ ok: false, error: 'Invalid profile ID.' });
+      return;
+    }
+    const check = validateRegistersPayload(req.body?.registers);
+    if (!check.ok) {
+      res.status(400).json({ ok: false, error: check.error });
+      return;
+    }
+    const savedCount = replaceProfileRegisters(profileId, check.value);
+    if (savedCount < 0) {
+      res.status(404).json({ ok: false, error: 'Profile not found.' });
+      return;
+    }
+    logEvent({
+      level: 'INFO',
+      event: 'storage.registers_saved',
+      message: `Saved ${savedCount} register definition(s) for profile "${profileId}"`,
+    });
+    res.json({ ok: true, savedCount });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to save profile registers.';
+    logEvent({ level: 'ERROR', event: 'storage.registers_write_failed', message: msg });
+    res.status(500).json({ ok: false, error: msg });
+  }
+});
+
+// Graceful shutdown stops all background pollers, releases PLC sockets, and checkpoints SQLite
 function shutdown() {
   for (const session of pollingSessions.values()) {
     session.stop('server_shutdown');
@@ -2249,6 +2413,8 @@ function shutdown() {
     client.close();
   }
   connectionPool.clear();
+  logEvent({ level: 'INFO', event: 'storage.shutdown', message: `Closing SQLite database at ${dbFilePath}` });
+  closeDb();
   process.exit(0);
 }
 process.on('SIGTERM', shutdown);
