@@ -48,6 +48,11 @@ function rowToSettings(row: typeof appSettingsTable.$inferSelect): {
   settings: AppSettings;
   darkMode: boolean;
 } {
+  const defaultScanFc = VALID_SCAN_FCS.has(row.defaultScanFc as 1 | 2 | 3 | 4)
+    ? (row.defaultScanFc as 1 | 2 | 3 | 4)
+    : DEFAULT_APP_SETTINGS.defaultScanFc;
+  const maxScanQty = defaultScanFc === 1 || defaultScanFc === 2 ? 2000 : 125;
+
   return {
     settings: {
       defaultHost: row.defaultHost || DEFAULT_APP_SETTINGS.defaultHost,
@@ -68,10 +73,8 @@ function rowToSettings(row: typeof appSettingsTable.$inferSelect): {
       maxReadRetries: clampInt(row.maxReadRetries, DEFAULT_APP_SETTINGS.maxReadRetries, 0, 5),
       retryDelayMs: clampInt(row.retryDelayMs, DEFAULT_APP_SETTINGS.retryDelayMs, 0, 3000),
       idleCloseSec: clampInt(row.idleCloseSec, DEFAULT_APP_SETTINGS.idleCloseSec, 10, 600),
-      defaultScanFc: VALID_SCAN_FCS.has(row.defaultScanFc as 1 | 2 | 3 | 4)
-        ? (row.defaultScanFc as 1 | 2 | 3 | 4)
-        : DEFAULT_APP_SETTINGS.defaultScanFc,
-      defaultScanQty: clampInt(row.defaultScanQty, DEFAULT_APP_SETTINGS.defaultScanQty, 1, 125),
+      defaultScanFc,
+      defaultScanQty: clampInt(row.defaultScanQty, DEFAULT_APP_SETTINGS.defaultScanQty, 1, maxScanQty),
       defaultByteOrder: VALID_BYTE_ORDERS.has(row.defaultByteOrder as ByteOrder)
         ? (row.defaultByteOrder as ByteOrder)
         : DEFAULT_APP_SETTINGS.defaultByteOrder,
@@ -109,6 +112,7 @@ export function getSettingsState(): { settings: AppSettings; darkMode: boolean }
 export function updateSettingsState(input: Record<string, unknown>): {
   settings: AppSettings;
   darkMode: boolean;
+  profiles: ConnectionProfile[];
 } {
   const current = getSettingsState();
   const nextHost = cleanStr(input.defaultHost, 253, current.settings.defaultHost);
@@ -128,6 +132,8 @@ export function updateSettingsState(input: Record<string, unknown>): {
     Number.isInteger(scanFcNum) && VALID_SCAN_FCS.has(scanFcNum as 1 | 2 | 3 | 4)
       ? (scanFcNum as 1 | 2 | 3 | 4)
       : current.settings.defaultScanFc;
+
+  const maxScanQty = defaultScanFc === 1 || defaultScanFc === 2 ? 2000 : 125;
 
   const nextSettings: AppSettings = {
     defaultHost,
@@ -162,32 +168,60 @@ export function updateSettingsState(input: Record<string, unknown>): {
     defaultScanFc,
     defaultScanQty:
       input.defaultScanQty !== undefined
-        ? clampInt(input.defaultScanQty, current.settings.defaultScanQty, 1, 125)
-        : current.settings.defaultScanQty,
+        ? clampInt(input.defaultScanQty, current.settings.defaultScanQty, 1, maxScanQty)
+        : Math.min(current.settings.defaultScanQty, maxScanQty),
     defaultByteOrder,
   };
 
   const darkMode =
     typeof input.darkMode === 'boolean' ? input.darkMode : current.darkMode;
+  const applyToProfiles = input.applyToProfiles === true;
+  const hasTimingUpdate =
+    input.connectionTimeoutMs !== undefined || input.defaultPollIntervalMs !== undefined;
+  const now = Date.now();
 
-  db.insert(appSettingsTable)
-    .values({
-      id: 'default',
-      ...nextSettings,
-      darkMode: darkMode ? 1 : 0,
-      updatedAt: Date.now(),
-    })
-    .onConflictDoUpdate({
-      target: appSettingsTable.id,
-      set: {
+  db.transaction((tx) => {
+    tx.insert(appSettingsTable)
+      .values({
+        id: 'default',
         ...nextSettings,
         darkMode: darkMode ? 1 : 0,
-        updatedAt: Date.now(),
-      },
-    })
-    .run();
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: appSettingsTable.id,
+        set: {
+          ...nextSettings,
+          darkMode: darkMode ? 1 : 0,
+          updatedAt: now,
+        },
+      })
+      .run();
 
-  return { settings: nextSettings, darkMode };
+    // Always keep Demo PLC synced with global timeout/poll defaults when timing settings are saved
+    if (hasTimingUpdate) {
+      if (applyToProfiles) {
+        tx.update(connectionProfilesTable)
+          .set({
+            timeoutMs: nextSettings.connectionTimeoutMs,
+            pollIntervalMs: nextSettings.defaultPollIntervalMs,
+            updatedAt: now,
+          })
+          .run();
+      } else {
+        tx.update(connectionProfilesTable)
+          .set({
+            timeoutMs: nextSettings.connectionTimeoutMs,
+            pollIntervalMs: nextSettings.defaultPollIntervalMs,
+            updatedAt: now,
+          })
+          .where(eq(connectionProfilesTable.mode, 'demo'))
+          .run();
+      }
+    }
+  });
+
+  return { settings: nextSettings, darkMode, profiles: listProfiles() };
 }
 
 export function listProfiles(): ConnectionProfile[] {

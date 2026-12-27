@@ -1750,6 +1750,7 @@ class PollingSession {
     idleCloseMs: number;
     chunks: ServerPollChunk[];
   }) {
+    const prevInterval = this.intervalMs;
     this.timeoutMs = opts.timeoutMs;
     this.intervalMs = opts.intervalMs;
     this.maxRetries = opts.maxRetries;
@@ -1757,6 +1758,12 @@ class PollingSession {
     this.idleCloseMs = opts.idleCloseMs;
     this.chunks = opts.chunks;
     this.lastClientAt = Date.now();
+    if (this.running && this.timer && opts.intervalMs !== prevInterval) {
+      clearTimeout(this.timer);
+      this.timer = null;
+      const token = this.runToken;
+      this.scheduleNext(token, 0);
+    }
   }
 
   updateChunks(chunks: ServerPollChunk[]) {
@@ -2128,9 +2135,11 @@ app.post('/api/modbus/poll/start', (req: Request, res: Response) => {
     return;
   }
   const intervalRaw = Number(req.body?.intervalMs ?? 1000);
-  const intervalMs = Number.isInteger(intervalRaw) && intervalRaw >= 250 && intervalRaw <= 10_000
-    ? intervalRaw
-    : 1000;
+  if (!Number.isInteger(intervalRaw) || intervalRaw < 250 || intervalRaw > 10_000) {
+    res.status(400).json({ ok: false, error: 'Poll interval must be an integer between 250 and 10000 ms.' });
+    return;
+  }
+  const intervalMs = intervalRaw;
   const maxRetriesRaw = Number(req.body?.maxRetries);
   const maxRetries = Number.isFinite(maxRetriesRaw) ? Math.min(5, Math.max(0, Math.round(maxRetriesRaw))) : 1;
   const retryDelayRaw = Number(req.body?.retryDelayMs);

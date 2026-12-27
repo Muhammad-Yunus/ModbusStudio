@@ -11,7 +11,7 @@ interface SettingsModalProps {
   open: boolean;
   settings: AppSettings;
   onClose: () => void;
-  onSave: (next: AppSettings) => void;
+  onSave: (next: AppSettings, applyToProfiles: boolean) => void;
 }
 
 export function SettingsModal({ open, settings, onClose, onSave }: SettingsModalProps) {
@@ -26,6 +26,7 @@ export function SettingsModal({ open, settings, onClose, onSave }: SettingsModal
   const [defaultScanFc, setDefaultScanFc] = useState<1 | 2 | 3 | 4>(settings.defaultScanFc);
   const [defaultScanQty, setDefaultScanQty] = useState(String(settings.defaultScanQty));
   const [defaultByteOrder, setDefaultByteOrder] = useState<ByteOrder>(settings.defaultByteOrder);
+  const [applyToProfiles, setApplyToProfiles] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -41,6 +42,7 @@ export function SettingsModal({ open, settings, onClose, onSave }: SettingsModal
     setDefaultScanFc(settings.defaultScanFc);
     setDefaultScanQty(String(settings.defaultScanQty));
     setDefaultByteOrder(settings.defaultByteOrder);
+    setApplyToProfiles(true);
     setError(null);
   }, [open, settings]);
 
@@ -95,19 +97,22 @@ export function SettingsModal({ open, settings, onClose, onSave }: SettingsModal
     if (!qtyRes.ok) return setError(qtyRes.error);
 
     setError(null);
-    onSave({
-      defaultHost: host,
-      defaultPort: portRes.value,
-      defaultUnitId: unitRes.value,
-      connectionTimeoutMs: timeoutRes.value,
-      defaultPollIntervalMs: pollRes.value,
-      maxReadRetries: retryRes.value,
-      retryDelayMs: delayRes.value,
-      idleCloseSec: idleRes.value,
-      defaultScanFc,
-      defaultScanQty: qtyRes.value,
-      defaultByteOrder,
-    });
+    onSave(
+      {
+        defaultHost: host,
+        defaultPort: portRes.value,
+        defaultUnitId: unitRes.value,
+        connectionTimeoutMs: timeoutRes.value,
+        defaultPollIntervalMs: pollRes.value,
+        maxReadRetries: retryRes.value,
+        retryDelayMs: delayRes.value,
+        idleCloseSec: idleRes.value,
+        defaultScanFc,
+        defaultScanQty: qtyRes.value,
+        defaultByteOrder,
+      },
+      applyToProfiles
+    );
   };
 
   return (
@@ -337,6 +342,17 @@ export function SettingsModal({ open, settings, onClose, onSave }: SettingsModal
                 </select>
               </div>
             </div>
+            <label className="flex items-start gap-2 pt-1 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={applyToProfiles}
+                onChange={(e) => setApplyToProfiles(e.target.checked)}
+                className="mt-0.5 w-3.5 h-3.5 accent-[#1e60ff] cursor-pointer"
+              />
+              <span className="text-[11px] leading-snug text-[var(--ms-muted)]">
+                Apply Timeout &amp; Poll Interval to all saved profiles (Demo PLC always follows these defaults).
+              </span>
+            </label>
           </div>
 
           {error && (

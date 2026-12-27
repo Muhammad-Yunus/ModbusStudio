@@ -204,6 +204,18 @@ export default function App() {
         setScanQuantity(data.settings.defaultScanQty);
         if (Array.isArray(data.profiles) && data.profiles.length > 0) {
           setSavedProfiles(data.profiles);
+          const demo = data.profiles.find((p) => p.mode === 'demo');
+          if (demo) {
+            setActiveProfile((prev) =>
+              prev.mode === 'demo'
+                ? {
+                    ...demo,
+                    timeoutMs: data.settings.connectionTimeoutMs,
+                    pollIntervalMs: data.settings.defaultPollIntervalMs,
+                  }
+                : prev
+            );
+          }
         }
       })
       .catch((err) => {
@@ -895,8 +907,12 @@ export default function App() {
       host: cleanHost,
       port,
       unitId,
-      timeoutMs: existing?.timeoutMs ?? appSettings.connectionTimeoutMs,
-      pollIntervalMs: existing?.pollIntervalMs ?? appSettings.defaultPollIntervalMs,
+      timeoutMs: isDemo
+        ? appSettings.connectionTimeoutMs
+        : existing?.timeoutMs ?? appSettings.connectionTimeoutMs,
+      pollIntervalMs: isDemo
+        ? appSettings.defaultPollIntervalMs
+        : existing?.pollIntervalMs ?? appSettings.defaultPollIntervalMs,
       mode: isDemo ? 'demo' : 'tcp',
       notes: existing?.notes,
     };
@@ -904,7 +920,15 @@ export default function App() {
   };
 
   const handleLaunchDemo = () => {
-    void connectProfile(DEMO_PROFILE, true);
+    const savedDemo = savedProfiles.find((p) => p.mode === 'demo') ?? DEMO_PROFILE;
+    void connectProfile(
+      {
+        ...savedDemo,
+        timeoutMs: appSettings.connectionTimeoutMs,
+        pollIntervalMs: appSettings.defaultPollIntervalMs,
+      },
+      true
+    );
   };
 
   const handleToggleConnection = async () => {
@@ -1598,15 +1622,31 @@ export default function App() {
         open={appSettingsOpen}
         settings={appSettings}
         onClose={() => setAppSettingsOpen(false)}
-        onSave={(next) => {
-          void saveSettingsToBackend(next)
+        onSave={(next, applyToProfiles) => {
+          void saveSettingsToBackend({ ...next, applyToProfiles })
             .then((saved) => {
               setAppSettings(saved.settings);
               setByteOrder(saved.settings.defaultByteOrder);
               setScanFc(saved.settings.defaultScanFc);
               setScanQuantity(saved.settings.defaultScanQty);
+              if (saved.profiles.length > 0) {
+                setSavedProfiles(saved.profiles);
+              }
+              setActiveProfile((prev) =>
+                prev.mode === 'demo' || applyToProfiles
+                  ? {
+                      ...prev,
+                      timeoutMs: saved.settings.connectionTimeoutMs,
+                      pollIntervalMs: saved.settings.defaultPollIntervalMs,
+                    }
+                  : prev
+              );
               setAppSettingsOpen(false);
-              showToast('Global settings saved to database');
+              showToast(
+                applyToProfiles
+                  ? 'Settings saved & applied to all profiles'
+                  : 'Global settings saved to database'
+              );
             })
             .catch((err) => {
               const msg = err instanceof Error ? err.message : 'Failed to save settings.';

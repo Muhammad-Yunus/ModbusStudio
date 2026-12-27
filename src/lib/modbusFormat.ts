@@ -445,7 +445,7 @@ export function validateTargetFields(input: {
 
   let timeoutMs = 2500;
   if (input.timeoutMs !== undefined) {
-    const tRes = validateStrictInt(input.timeoutMs, 300, 8000, 'Timeout');
+    const tRes = validateStrictInt(input.timeoutMs, 300, 10000, 'Timeout');
     if (!tRes.ok) errors.timeoutMs = tRes.error;
     else timeoutMs = tRes.value;
   }

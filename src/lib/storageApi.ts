@@ -18,12 +18,13 @@ export async function fetchBootstrapState(): Promise<BootstrapResponse> {
 }
 
 export async function saveSettingsToBackend(
-  patch: Partial<AppSettings> & { darkMode?: boolean }
-): Promise<{ settings: AppSettings; darkMode: boolean }> {
+  patch: Partial<AppSettings> & { darkMode?: boolean; applyToProfiles?: boolean }
+): Promise<{ settings: AppSettings; darkMode: boolean; profiles: ConnectionProfile[] }> {
   const data = await fetchJson<{
     ok: boolean;
     settings: AppSettings;
     darkMode: boolean;
+    profiles: ConnectionProfile[];
     error?: string;
   }>('/api/storage/settings', {
     method: 'PUT',
@@ -33,7 +34,11 @@ export async function saveSettingsToBackend(
   if (!data.ok) {
     throw new Error(data.error || 'Failed to save settings to backend database.');
   }
-  return { settings: data.settings, darkMode: data.darkMode };
+  return {
+    settings: data.settings,
+    darkMode: data.darkMode,
+    profiles: Array.isArray(data.profiles) ? data.profiles : [],
+  };
 }
 
 export async function upsertProfileToBackend(
