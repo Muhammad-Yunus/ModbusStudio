@@ -4,7 +4,7 @@ export const DEMO_PROFILE: ConnectionProfile = {
   id: 'demo-moxa-mb3180',
   name: 'Moxa MGate MB3180',
   host: 'demo://moxa-mb3180',
-  port: 502,
+  port: 5020,
   unitId: 1,
   timeoutMs: 2500,
   pollIntervalMs: 1000,

@@ -119,7 +119,7 @@ function validateTarget(rawHost: unknown, rawPort: unknown, rawUnitId: unknown, 
     }
   }
 
-  const port = Number(rawPort ?? 502);
+  const port = Number(rawPort ?? 5020);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     return { error: 'TCP port must be an integer between 1 and 65535.' };
   }
@@ -179,7 +179,7 @@ function formatConnectionHint(host: string): string {
   if (/^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[0-1])\.)/.test(host)) {
     return 'Private LAN IPs are reachable only when Modbus Studio runs on your local PC/network. Use Demo PLC only for UI preview.';
   }
-  return 'Check target reachability, open TCP port 502, firewall rules, and matching Unit ID.';
+  return 'Check target reachability, open TCP port (default 5020), firewall rules, and matching Unit ID.';
 }
 
 // ---------- Production-Grade Persistent Modbus TCP Connection Pool ----------
@@ -935,7 +935,7 @@ app.post('/api/modbus/connect', async (req: Request, res: Response) => {
 app.post('/api/modbus/disconnect', (req: Request, res: Response) => {
   const requestId = makeRequestId();
   const host = typeof req.body?.host === 'string' ? req.body.host.trim() : '';
-  const port = Number(req.body?.port ?? 502);
+  const port = Number(req.body?.port ?? 5020);
 
   if (isDemoHost(host)) {
     logEvent({
@@ -2185,7 +2185,7 @@ app.post('/api/modbus/poll/stop', (req: Request, res: Response) => {
   if (!sessionId && typeof req.body?.host === 'string') {
     sessionId = makePollSessionId(
       req.body.host.trim(),
-      Number(req.body?.port ?? 502),
+      Number(req.body?.port ?? 5020),
       Number(req.body?.unitId ?? 1)
     );
   }

@@ -219,7 +219,7 @@ export function LandingView({
                     setPort(e.target.value);
                     if (formErrors.port) setFormErrors((prev) => ({ ...prev, port: undefined }));
                   }}
-                  placeholder="502"
+                  placeholder="5020"
                   className={`ms-input w-full h-9 px-3 text-sm font-mono tabular-nums ${
                     formErrors.port ? 'border-[#dc2626]' : ''
                   }`}

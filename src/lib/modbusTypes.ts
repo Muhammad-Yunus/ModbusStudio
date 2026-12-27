@@ -141,7 +141,7 @@ export interface AppSettings {
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   defaultHost: '192.168.127.254',
-  defaultPort: 502,
+  defaultPort: 5020,
   defaultUnitId: 1,
   connectionTimeoutMs: 2500,
   defaultPollIntervalMs: 1000,
