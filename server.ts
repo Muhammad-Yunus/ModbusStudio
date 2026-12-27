@@ -833,6 +833,10 @@ function runDemoWrite(unitId: number, fc: number, address: number, values: numbe
 }
 
 // ---------- REST API Routes ----------
+app.get('/health', (_req: Request, res: Response) => {
+  res.json({ ok: true });
+});
+
 app.get('/api/modbus/health', (_req: Request, res: Response) => {
   res.json({
     ok: true,
@@ -1592,7 +1596,7 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname);
+    const distPath = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
