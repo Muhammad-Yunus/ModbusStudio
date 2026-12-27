@@ -843,6 +843,7 @@ app.get('/api/modbus/health', (_req: Request, res: Response) => {
     uptimeSec: Math.round(process.uptime()),
     stats: serverStats,
     connections: Array.from(connectionPool.values()).map((c) => c.getStats()),
+    pollSessions: Array.from(pollingSessions.values()).map((s) => s.getSummary()),
   });
 });
 
@@ -1577,8 +1578,672 @@ app.post('/api/modbus/ai-lookup', async (req: Request, res: Response) => {
   }
 });
 
-// Graceful shutdown releases all active PLC sockets
+// ---------- Server-Side Continuous Polling Engine + SSE Streaming ----------
+interface ServerPollChunk {
+  fc: 1 | 2 | 3 | 4;
+  address: number;
+  quantity: number;
+}
+
+interface BufferedSamplePoint {
+  ts: number;
+  raw: number;
+  wordHigh?: number;
+}
+
+interface StreamEnvelope {
+  seq: number;
+  event: 'sample' | 'poll_error';
+  data: Record<string, unknown>;
+}
+
+const MAX_POLL_CHUNKS = 100;
+const MAX_SAMPLES_PER_POINT = 120;
+const MAX_STREAM_EVENTS = 200;
+const MAX_BUFFER_KEYS = 2000;
+const ORPHAN_POLL_TIMEOUT_MS = 10 * 60 * 1000; // Stop only if 0 UI clients stay connected for 10 min
+const SSE_HEARTBEAT_MS = 15_000;
+
+function fcToTableName(fc: 1 | 2 | 3 | 4): 'coil' | 'discrete' | 'holding' | 'input' {
+  switch (fc) {
+    case 1:
+      return 'coil';
+    case 2:
+      return 'discrete';
+    case 3:
+      return 'holding';
+    case 4:
+      return 'input';
+  }
+}
+
+function validatePollChunks(rawChunks: unknown): { ok: true; chunks: ServerPollChunk[] } | { ok: false; error: string } {
+  if (!Array.isArray(rawChunks) || rawChunks.length === 0) {
+    return { ok: false, error: 'At least one poll chunk is required.' };
+  }
+  if (rawChunks.length > MAX_POLL_CHUNKS) {
+    return { ok: false, error: `Maximum ${MAX_POLL_CHUNKS} poll chunks supported per session.` };
+  }
+  const chunks: ServerPollChunk[] = [];
+  for (let i = 0; i < rawChunks.length; i++) {
+    const c = rawChunks[i] as Record<string, unknown> | null;
+    if (!c || typeof c !== 'object') {
+      return { ok: false, error: `Chunk #${i + 1} must be an object.` };
+    }
+    const fc = Number(c.fc);
+    const address = Number(c.address);
+    const quantity = Number(c.quantity);
+    if (![1, 2, 3, 4].includes(fc)) {
+      return { ok: false, error: `Chunk #${i + 1}: fc must be 1, 2, 3, or 4.` };
+    }
+    if (!Number.isInteger(address) || address < 0 || address > 65535) {
+      return { ok: false, error: `Chunk #${i + 1}: address must be 0..65535.` };
+    }
+    const maxQty = fc === 1 || fc === 2 ? 2000 : 125;
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > maxQty) {
+      return { ok: false, error: `Chunk #${i + 1}: quantity must be 1..${maxQty}.` };
+    }
+    if (address + quantity > 65536) {
+      return { ok: false, error: `Chunk #${i + 1}: address + quantity exceeds 65535.` };
+    }
+    chunks.push({ fc: fc as 1 | 2 | 3 | 4, address, quantity });
+  }
+  return { ok: true, chunks };
+}
+
+class PollingSession {
+  readonly sessionId: string;
+  readonly host: string;
+  readonly port: number;
+  readonly unitId: number;
+  readonly isDemo: boolean;
+  timeoutMs: number;
+  intervalMs: number;
+  maxRetries: number;
+  retryDelayMs: number;
+  idleCloseMs: number;
+  chunks: ServerPollChunk[];
+
+  private running = false;
+  private runToken = 0;
+  private timer: NodeJS.Timeout | null = null;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private seq = 0;
+  private pollCount = 0;
+  private lastLatencyMs: number | null = null;
+  private lastError: string | null = null;
+  private lastPollAt: number | null = null;
+  private lastClientAt = Date.now();
+  private subscribers = new Set<Response>();
+  private eventLog: StreamEnvelope[] = [];
+  private sampleBuffers = new Map<string, BufferedSamplePoint[]>();
+
+  constructor(opts: {
+    sessionId: string;
+    host: string;
+    port: number;
+    unitId: number;
+    isDemo: boolean;
+    timeoutMs: number;
+    intervalMs: number;
+    maxRetries: number;
+    retryDelayMs: number;
+    idleCloseMs: number;
+    chunks: ServerPollChunk[];
+  }) {
+    this.sessionId = opts.sessionId;
+    this.host = opts.host;
+    this.port = opts.port;
+    this.unitId = opts.unitId;
+    this.isDemo = opts.isDemo;
+    this.timeoutMs = opts.timeoutMs;
+    this.intervalMs = opts.intervalMs;
+    this.maxRetries = opts.maxRetries;
+    this.retryDelayMs = opts.retryDelayMs;
+    this.idleCloseMs = opts.idleCloseMs;
+    this.chunks = opts.chunks;
+  }
+
+  getSummary() {
+    return {
+      sessionId: this.sessionId,
+      target: this.isDemo ? this.host : `${this.host}:${this.port}`,
+      unitId: this.unitId,
+      running: this.running,
+      intervalMs: this.intervalMs,
+      chunksCount: this.chunks.length,
+      pollCount: this.pollCount,
+      subscribers: this.subscribers.size,
+      lastLatencyMs: this.lastLatencyMs,
+      lastError: this.lastError,
+      lastPollAt: this.lastPollAt,
+      seq: this.seq,
+    };
+  }
+
+  updateConfig(opts: {
+    timeoutMs: number;
+    intervalMs: number;
+    maxRetries: number;
+    retryDelayMs: number;
+    idleCloseMs: number;
+    chunks: ServerPollChunk[];
+  }) {
+    this.timeoutMs = opts.timeoutMs;
+    this.intervalMs = opts.intervalMs;
+    this.maxRetries = opts.maxRetries;
+    this.retryDelayMs = opts.retryDelayMs;
+    this.idleCloseMs = opts.idleCloseMs;
+    this.chunks = opts.chunks;
+    this.lastClientAt = Date.now();
+  }
+
+  updateChunks(chunks: ServerPollChunk[]) {
+    this.chunks = chunks;
+    this.lastClientAt = Date.now();
+  }
+
+  private writeSse(res: Response, event: string, data: unknown, id?: number) {
+    try {
+      const idLine = id !== undefined ? `id: ${id}\n` : '';
+      res.write(`${idLine}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    } catch {
+      this.subscribers.delete(res);
+    }
+  }
+
+  private broadcast(event: string, data: unknown, id?: number) {
+    for (const res of Array.from(this.subscribers)) {
+      if (res.writableEnded || res.destroyed) {
+        this.subscribers.delete(res);
+        continue;
+      }
+      this.writeSse(res, event, data, id);
+    }
+  }
+
+  private startHeartbeat() {
+    if (this.heartbeatTimer) return;
+    this.heartbeatTimer = setInterval(() => {
+      for (const res of Array.from(this.subscribers)) {
+        if (res.writableEnded || res.destroyed) {
+          this.subscribers.delete(res);
+          continue;
+        }
+        try {
+          res.write(': ping\n\n');
+        } catch {
+          this.subscribers.delete(res);
+        }
+      }
+    }, SSE_HEARTBEAT_MS);
+    this.heartbeatTimer.unref();
+  }
+
+  private stopHeartbeatIfEmpty() {
+    if (this.subscribers.size === 0 && this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  buildSnapshot() {
+    const buffers: Record<string, BufferedSamplePoint[]> = {};
+    for (const [k, pts] of this.sampleBuffers.entries()) {
+      buffers[k] = pts;
+    }
+    return {
+      sessionId: this.sessionId,
+      running: this.running,
+      seq: this.seq,
+      intervalMs: this.intervalMs,
+      pollCount: this.pollCount,
+      lastLatencyMs: this.lastLatencyMs,
+      lastError: this.lastError,
+      lastPollAt: this.lastPollAt,
+      buffers,
+    };
+  }
+
+  subscribe(res: Response, sinceSeq: number) {
+    this.subscribers.add(res);
+    this.lastClientAt = Date.now();
+    this.startHeartbeat();
+
+    const oldestSeq = this.eventLog.length > 0 ? this.eventLog[0].seq : this.seq + 1;
+    // Replay missed deltas if cursor is within ring buffer; otherwise send full snapshot
+    if (sinceSeq > 0 && sinceSeq >= oldestSeq - 1 && sinceSeq <= this.seq) {
+      const missed = this.eventLog.filter((env) => env.seq > sinceSeq);
+      for (const env of missed) {
+        this.writeSse(res, env.event, env.data, env.seq);
+      }
+      if (!this.running) {
+        this.writeSse(res, 'stopped', { sessionId: this.sessionId, reason: 'stopped' });
+      }
+    } else {
+      this.writeSse(res, 'snapshot', this.buildSnapshot(), this.seq);
+      if (!this.running) {
+        this.writeSse(res, 'stopped', { sessionId: this.sessionId, reason: 'stopped' });
+      }
+    }
+  }
+
+  unsubscribe(res: Response) {
+    this.subscribers.delete(res);
+    this.lastClientAt = Date.now();
+    this.stopHeartbeatIfEmpty();
+  }
+
+  private pushEvent(event: 'sample' | 'poll_error', payload: Record<string, unknown>) {
+    this.seq += 1;
+    const data = { ...payload, seq: this.seq };
+    this.eventLog.push({ seq: this.seq, event, data });
+    if (this.eventLog.length > MAX_STREAM_EVENTS) {
+      this.eventLog.splice(0, this.eventLog.length - MAX_STREAM_EVENTS);
+    }
+    this.broadcast(event, data, this.seq);
+  }
+
+  private recordSampleBuffer(fc: 1 | 2 | 3 | 4, address: number, values: number[], ts: number) {
+    const table = fcToTableName(fc);
+    const isBit = table === 'coil' || table === 'discrete';
+    for (let idx = 0; idx < values.length; idx++) {
+      const addr = address + idx;
+      const key = `${table}:${addr}`;
+      if (!this.sampleBuffers.has(key) && this.sampleBuffers.size >= MAX_BUFFER_KEYS) {
+        continue;
+      }
+      const raw = isBit ? (values[idx] ? 1 : 0) : values[idx];
+      const wordHigh = !isBit && idx + 1 < values.length ? values[idx + 1] : undefined;
+      let list = this.sampleBuffers.get(key);
+      if (!list) {
+        list = [];
+        this.sampleBuffers.set(key, list);
+      }
+      list.push({ ts, raw, wordHigh });
+      if (list.length > MAX_SAMPLES_PER_POINT) {
+        list.splice(0, list.length - MAX_SAMPLES_PER_POINT);
+      }
+    }
+  }
+
+  start() {
+    if (this.running) {
+      // Already running — live config updated cleanly without losing buffer or duplicating timers
+      return;
+    }
+    this.running = true;
+    this.lastClientAt = Date.now();
+    const token = ++this.runToken;
+    logEvent({
+      level: 'INFO',
+      event: 'poll.started',
+      target: this.isDemo ? this.host : `${this.host}:${this.port}`,
+      unitId: this.unitId,
+      message: `Started server-side polling (${this.chunks.length} chunks @ ${this.intervalMs}ms)`,
+    });
+    void this.runCycle(token);
+  }
+
+  stop(reason = 'stopped') {
+    if (!this.running && !this.timer) return;
+    this.running = false;
+    this.runToken += 1;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    logEvent({
+      level: 'INFO',
+      event: 'poll.stopped',
+      target: this.isDemo ? this.host : `${this.host}:${this.port}`,
+      unitId: this.unitId,
+      message: `Stopped server-side polling (${reason})`,
+    });
+    this.broadcast('stopped', { sessionId: this.sessionId, reason });
+  }
+
+  closeAllSubscribers() {
+    for (const res of Array.from(this.subscribers)) {
+      try {
+        res.end();
+      } catch {
+        // Ignore already-closed stream
+      }
+    }
+    this.subscribers.clear();
+    this.stopHeartbeatIfEmpty();
+  }
+
+  private scheduleNext(token: number, elapsedMs: number) {
+    if (!this.running || token !== this.runToken) return;
+    const waitMs = Math.max(50, this.intervalMs - elapsedMs);
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      void this.runCycle(token);
+    }, waitMs);
+    this.timer.unref();
+  }
+
+  private async runCycle(token: number) {
+    if (!this.running || token !== this.runToken) return;
+
+    // Orphan guard: stop only if zero UI tabs stayed connected for ORPHAN_POLL_TIMEOUT_MS
+    if (this.subscribers.size === 0 && Date.now() - this.lastClientAt > ORPHAN_POLL_TIMEOUT_MS) {
+      this.stop('no_clients_timeout');
+      return;
+    }
+
+    const cycleStart = Date.now();
+    const activeChunks = this.chunks.slice();
+    let anySuccess = false;
+
+    for (const chunk of activeChunks) {
+      if (!this.running || token !== this.runToken) return;
+      const requestId = makeRequestId();
+      serverStats.totalRequests++;
+
+      if (this.isDemo) {
+        const result = runDemoRead(this.unitId, chunk.fc, chunk.address, chunk.quantity);
+        const ts = Date.now();
+        this.lastPollAt = ts;
+        this.lastLatencyMs = result.latencyMs;
+        if (result.ok) {
+          anySuccess = true;
+          this.lastError = null;
+          this.recordSampleBuffer(chunk.fc, chunk.address, result.values, ts);
+          this.pushEvent('sample', {
+            requestId,
+            fc: chunk.fc,
+            address: chunk.address,
+            quantity: chunk.quantity,
+            values: result.values,
+            txHex: result.txHex,
+            rxHex: result.rxHex,
+            latencyMs: result.latencyMs,
+            attempts: 1,
+            timestamp: ts,
+          });
+        } else {
+          serverStats.totalErrors++;
+          this.lastError = result.error ?? 'Demo read failed';
+          this.pushEvent('poll_error', {
+            requestId,
+            fc: chunk.fc,
+            address: chunk.address,
+            quantity: chunk.quantity,
+            error: this.lastError,
+            txHex: result.txHex,
+            rxHex: result.rxHex,
+            latencyMs: result.latencyMs,
+            timestamp: ts,
+          });
+        }
+        continue;
+      }
+
+      try {
+        const pdu = Buffer.alloc(5);
+        pdu.writeUInt8(chunk.fc, 0);
+        pdu.writeUInt16BE(chunk.address, 1);
+        pdu.writeUInt16BE(chunk.quantity, 3);
+
+        const client = getClient(this.host, this.port);
+        client.setIdleCloseMs(this.idleCloseMs);
+        const { txFrame, rxFrame, latencyMs, attempts } = await client.execute(
+          this.unitId,
+          pdu,
+          this.timeoutMs,
+          requestId,
+          true,
+          this.maxRetries,
+          this.retryDelayMs
+        );
+        if (!this.running || token !== this.runToken) return;
+
+        const parsed = parseReadResponse(chunk.fc, chunk.quantity, rxFrame);
+        const txHex = toHex(txFrame);
+        const rxHex = toHex(rxFrame);
+        const ts = Date.now();
+        this.lastPollAt = ts;
+        this.lastLatencyMs = latencyMs;
+
+        if (parsed.ok) {
+          anySuccess = true;
+          this.lastError = null;
+          this.recordSampleBuffer(chunk.fc, chunk.address, parsed.values, ts);
+          this.pushEvent('sample', {
+            requestId,
+            fc: chunk.fc,
+            address: chunk.address,
+            quantity: chunk.quantity,
+            values: parsed.values,
+            txHex,
+            rxHex,
+            latencyMs,
+            attempts,
+            timestamp: ts,
+          });
+        } else {
+          serverStats.totalErrors++;
+          this.lastError = parsed.error ?? 'Modbus read exception';
+          logEvent({
+            level: 'WARN',
+            event: 'poll.chunk_exception',
+            requestId,
+            target: `${this.host}:${this.port}`,
+            unitId: this.unitId,
+            fc: chunk.fc,
+            address: chunk.address,
+            quantity: chunk.quantity,
+            latencyMs,
+            attempt: attempts,
+            txHex,
+            rxHex,
+            message: this.lastError,
+          });
+          this.pushEvent('poll_error', {
+            requestId,
+            fc: chunk.fc,
+            address: chunk.address,
+            quantity: chunk.quantity,
+            error: this.lastError,
+            txHex,
+            rxHex,
+            latencyMs,
+            timestamp: ts,
+          });
+        }
+      } catch (err) {
+        if (!this.running || token !== this.runToken) return;
+        serverStats.totalErrors++;
+        const msg = err instanceof Error ? err.message : 'Modbus TCP poll failed.';
+        const ts = Date.now();
+        this.lastPollAt = ts;
+        this.lastError = msg;
+        logEvent({
+          level: 'ERROR',
+          event: 'poll.chunk_failed',
+          requestId,
+          target: `${this.host}:${this.port}`,
+          unitId: this.unitId,
+          fc: chunk.fc,
+          address: chunk.address,
+          quantity: chunk.quantity,
+          message: msg,
+        });
+        this.pushEvent('poll_error', {
+          requestId,
+          fc: chunk.fc,
+          address: chunk.address,
+          quantity: chunk.quantity,
+          error: msg,
+          txHex: '',
+          rxHex: '',
+          latencyMs: this.timeoutMs,
+          timestamp: ts,
+        });
+      }
+    }
+
+    if (anySuccess) {
+      this.pollCount += 1;
+    }
+
+    this.scheduleNext(token, Date.now() - cycleStart);
+  }
+}
+
+const pollingSessions = new Map<string, PollingSession>();
+
+function makePollSessionId(host: string, port: number, unitId: number): string {
+  return `${host.toLowerCase()}:${port}:u${unitId}`;
+}
+
+app.post('/api/modbus/poll/start', (req: Request, res: Response) => {
+  const target = validateTarget(req.body?.host, req.body?.port, req.body?.unitId, req.body?.timeoutMs);
+  if ('error' in target) {
+    res.status(400).json({ ok: false, error: target.error });
+    return;
+  }
+  const intervalRaw = Number(req.body?.intervalMs ?? 1000);
+  const intervalMs = Number.isInteger(intervalRaw) && intervalRaw >= 250 && intervalRaw <= 10_000
+    ? intervalRaw
+    : 1000;
+  const maxRetriesRaw = Number(req.body?.maxRetries);
+  const maxRetries = Number.isFinite(maxRetriesRaw) ? Math.min(5, Math.max(0, Math.round(maxRetriesRaw))) : 1;
+  const retryDelayRaw = Number(req.body?.retryDelayMs);
+  const retryDelayMs = Number.isFinite(retryDelayRaw) ? Math.min(3000, Math.max(0, Math.round(retryDelayRaw))) : 150;
+  const idleCloseRaw = Number(req.body?.idleCloseMs);
+  const idleCloseMs = Number.isFinite(idleCloseRaw) ? Math.min(600_000, Math.max(10_000, Math.round(idleCloseRaw))) : IDLE_CLOSE_MS;
+
+  const chunkCheck = validatePollChunks(req.body?.chunks);
+  if ('error' in chunkCheck) {
+    res.status(400).json({ ok: false, error: chunkCheck.error });
+    return;
+  }
+
+  const sessionId = makePollSessionId(target.host, target.port, target.unitId);
+  let session = pollingSessions.get(sessionId);
+  if (session) {
+    session.updateConfig({
+      timeoutMs: target.timeoutMs,
+      intervalMs,
+      maxRetries,
+      retryDelayMs,
+      idleCloseMs,
+      chunks: chunkCheck.chunks,
+    });
+  } else {
+    session = new PollingSession({
+      sessionId,
+      host: target.host,
+      port: target.port,
+      unitId: target.unitId,
+      isDemo: target.isDemo,
+      timeoutMs: target.timeoutMs,
+      intervalMs,
+      maxRetries,
+      retryDelayMs,
+      idleCloseMs,
+      chunks: chunkCheck.chunks,
+    });
+    pollingSessions.set(sessionId, session);
+  }
+  session.start();
+
+  const summary = session.getSummary();
+  res.json({
+    ok: true,
+    sessionId: summary.sessionId,
+    running: summary.running,
+    intervalMs: summary.intervalMs,
+    chunksCount: summary.chunksCount,
+    pollCount: summary.pollCount,
+    seq: summary.seq,
+  });
+});
+
+app.post('/api/modbus/poll/chunks', (req: Request, res: Response) => {
+  const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : '';
+  const session = pollingSessions.get(sessionId);
+  if (!session) {
+    res.status(404).json({ ok: false, error: 'Polling session not found.' });
+    return;
+  }
+  const chunkCheck = validatePollChunks(req.body?.chunks);
+  if ('error' in chunkCheck) {
+    res.status(400).json({ ok: false, error: chunkCheck.error });
+    return;
+  }
+  session.updateChunks(chunkCheck.chunks);
+  res.json({ ok: true, sessionId, chunksCount: chunkCheck.chunks.length });
+});
+
+app.post('/api/modbus/poll/stop', (req: Request, res: Response) => {
+  let sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : '';
+  if (!sessionId && typeof req.body?.host === 'string') {
+    sessionId = makePollSessionId(
+      req.body.host.trim(),
+      Number(req.body?.port ?? 502),
+      Number(req.body?.unitId ?? 1)
+    );
+  }
+  const session = pollingSessions.get(sessionId);
+  if (!session) {
+    res.json({ ok: true, stopped: false });
+    return;
+  }
+  session.stop('client_stop');
+  res.json({ ok: true, stopped: true, sessionId });
+});
+
+app.get('/api/modbus/poll/status', (_req: Request, res: Response) => {
+  res.json({
+    ok: true,
+    sessions: Array.from(pollingSessions.values()).map((s) => s.getSummary()),
+  });
+});
+
+app.get('/api/modbus/poll/stream', (req: Request, res: Response) => {
+  const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : '';
+  const session = pollingSessions.get(sessionId);
+  if (!session) {
+    res.status(404).json({ ok: false, error: 'Polling session not found.' });
+    return;
+  }
+
+  const lastEventHeader = req.headers['last-event-id'];
+  const headerSeq = typeof lastEventHeader === 'string' ? Number(lastEventHeader) : 0;
+  const querySeq = Number(req.query.sinceSeq ?? 0);
+  const sinceSeq = Number.isFinite(headerSeq) && headerSeq > 0
+    ? headerSeq
+    : Number.isFinite(querySeq) && querySeq > 0
+      ? querySeq
+      : 0;
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof res.flushHeaders === 'function') {
+    res.flushHeaders();
+  }
+
+  session.subscribe(res, sinceSeq);
+
+  req.on('close', () => {
+    session.unsubscribe(res);
+  });
+});
+
+// Graceful shutdown stops all background pollers and releases all active PLC sockets
 function shutdown() {
+  for (const session of pollingSessions.values()) {
+    session.stop('server_shutdown');
+    session.closeAllSubscribers();
+  }
+  pollingSessions.clear();
   for (const [key, client] of connectionPool.entries()) {
     logEvent({ level: 'INFO', event: 'tcp.shutdown', target: key, message: 'Closing socket on server exit' });
     client.close();

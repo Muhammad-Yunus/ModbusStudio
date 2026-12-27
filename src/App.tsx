@@ -10,6 +10,11 @@ import {
   type ModbusReadResponse,
   type ModbusWriteResponse,
   type PacketLogEntry,
+  type PollChunk,
+  type PollErrorEvent,
+  type PollSampleEvent,
+  type PollSnapshotEvent,
+  type PollStartResponse,
   type RegisterItem,
   type RegisterTable,
 } from './lib/modbusTypes';
@@ -277,6 +282,10 @@ export default function App() {
   const toastTimer = useRef<number | null>(null);
   const pollBusyRef = useRef(false);
   const registersRef = useRef<RegisterItem[]>(registers);
+  const eventSourceRef = useRef<EventSource | null>(null);
+  const activePollSessionRef = useRef<string | null>(null);
+  const lastPollSeqRef = useRef(0);
+  const lastChunksSigRef = useRef('');
 
   useEffect(() => {
     registersRef.current = registers;
@@ -614,14 +623,349 @@ export default function App() {
     [appSettings.idleCloseSec, performReadBatch, pollAllTables, scanAddress, scanFc, scanQuantity, showToast, upsertProfile]
   );
 
-  // Auto Poll timer: always poll all mapped tables (FC01/FC02/FC03/FC04) so Discrete Inputs (X0, X1), Coils, Holding & Input stay live
+  const applyReadValues = useCallback(
+    (
+      table: RegisterTable,
+      fc: 1 | 2 | 3 | 4,
+      address: number,
+      values: number[],
+      rxTs: number,
+      silent: boolean
+    ) => {
+      const isBitTable = table === 'coil' || table === 'discrete';
+      setRegisters((prev) => {
+        const next = [...prev];
+        let mutated = false;
+        values.forEach((val, idx) => {
+          const addr = address + idx;
+          const existingIdx = next.findIndex((r) => r.table === table && r.address === addr);
+          const companionHigh =
+            !isBitTable && idx + 1 < values.length ? values[idx + 1] : undefined;
+          const normalizedVal = isBitTable ? (val ? 1 : 0) : val;
+          if (existingIdx >= 0) {
+            const cur = next[existingIdx];
+            const nextWordHigh = isBitTable
+              ? undefined
+              : companionHigh !== undefined
+                ? companionHigh
+                : cur.wordHigh;
+            const lastSample = cur.samples[cur.samples.length - 1];
+            const nextSamples =
+              lastSample && lastSample.ts >= rxTs
+                ? cur.samples
+                : [...cur.samples.slice(-59), { ts: rxTs, raw: normalizedVal, wordHigh: nextWordHigh }];
+            next[existingIdx] = {
+              ...cur,
+              rawValue: normalizedVal,
+              wordHigh: nextWordHigh,
+              hasValue: true,
+              samples: nextSamples,
+              updatedAt: lastSample && lastSample.ts > rxTs ? cur.updatedAt : rxTs,
+            };
+            mutated = true;
+          } else if (!silent) {
+            next.push({
+              id: `${table}-${addr}`,
+              table,
+              address: addr,
+              name: `${TABLE_META[table].short}_${formatModbusAddress(table, addr)}`,
+              description: `Discovered via ${formatFunctionCodeLabel(fc)}`,
+              format: isBitTable ? 'BIN' : 'UINT16',
+              access: TABLE_META[table].access,
+              rawValue: normalizedVal,
+              wordHigh: companionHigh,
+              hasValue: true,
+              samples: [{ ts: rxTs, raw: normalizedVal, wordHigh: companionHigh }],
+              min: 0,
+              max: isBitTable ? 1 : 65535,
+              updatedAt: rxTs,
+              autoMapped: false,
+              aliases: [`addr_${addr}`],
+            });
+            mutated = true;
+          }
+        });
+        return mutated ? next : prev;
+      });
+    },
+    []
+  );
+
+  const computeDesiredPollChunks = useCallback((): PollChunk[] => {
+    const chunks = buildReadChunks(registersRef.current).map((c) => ({
+      fc: c.fc,
+      address: c.address,
+      quantity: c.quantity,
+    }));
+    if (chunks.length > 0) return chunks;
+    return [{ fc: scanFc, address: scanAddress, quantity: scanQuantity }];
+  }, [scanAddress, scanFc, scanQuantity]);
+
+  const stopServerPolling = useCallback((sessionId?: string | null) => {
+    if (eventSourceRef.current) {
+      eventSourceRef.current.close();
+      eventSourceRef.current = null;
+    }
+    const targetSession = sessionId ?? activePollSessionRef.current;
+    activePollSessionRef.current = null;
+    lastPollSeqRef.current = 0;
+    lastChunksSigRef.current = '';
+    if (targetSession) {
+      void fetch('/api/modbus/poll/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: targetSession }),
+      }).catch(() => {
+        // Ignore cleanup network errors
+      });
+    }
+  }, []);
+
+  // Server-side continuous polling engine + SSE stream (survives browser minimize / background throttling)
+  useEffect(() => {
+    if (!connected || !isPolling || view !== 'workspace') {
+      return;
+    }
+
+    let cancelled = false;
+    let currentSessionId: string | null = null;
+    const tableByFc: Record<1 | 2 | 3 | 4, RegisterTable> = {
+      1: 'coil',
+      2: 'discrete',
+      3: 'holding',
+      4: 'input',
+    };
+
+    const openStream = (sessionId: string, sinceSeq = 0) => {
+      if (cancelled) return;
+      if (eventSourceRef.current) {
+        eventSourceRef.current.close();
+        eventSourceRef.current = null;
+      }
+      const url = `/api/modbus/poll/stream?sessionId=${encodeURIComponent(sessionId)}${
+        sinceSeq > 0 ? `&sinceSeq=${sinceSeq}` : ''
+      }`;
+      const es = new EventSource(url);
+      eventSourceRef.current = es;
+
+      es.addEventListener('snapshot', (evt) => {
+        try {
+          const snap = JSON.parse((evt as MessageEvent).data) as PollSnapshotEvent;
+          if (snap.seq > lastPollSeqRef.current) lastPollSeqRef.current = snap.seq;
+          setPollCount((c) => Math.max(c, snap.pollCount));
+          setLastLatencyMs(snap.lastLatencyMs);
+          setLastError(snap.lastError);
+
+          if (snap.buffers && Object.keys(snap.buffers).length > 0) {
+            setRegisters((prev) => {
+              let changed = false;
+              const next = prev.map((reg) => {
+                const key = `${reg.table}:${reg.address}`;
+                const buf = snap.buffers[key];
+                if (!buf || buf.length === 0) return reg;
+                const mergedMap = new Map<number, typeof buf[number]>();
+                reg.samples.forEach((s) => mergedMap.set(s.ts, s));
+                buf.forEach((s) => mergedMap.set(s.ts, s));
+                const merged = Array.from(mergedMap.values())
+                  .sort((a, b) => a.ts - b.ts)
+                  .slice(-60);
+                const latest = merged[merged.length - 1];
+                if (!latest) return reg;
+                const isBit = reg.table === 'coil' || reg.table === 'discrete';
+                changed = true;
+                return {
+                  ...reg,
+                  rawValue: isBit ? (latest.raw ? 1 : 0) : latest.raw,
+                  wordHigh: isBit ? undefined : (latest.wordHigh ?? reg.wordHigh),
+                  hasValue: true,
+                  samples: merged,
+                  updatedAt: latest.ts,
+                };
+              });
+              return changed ? next : prev;
+            });
+          }
+        } catch {
+          // Ignore malformed snapshot frame
+        }
+      });
+
+      es.addEventListener('sample', (evt) => {
+        try {
+          const sample = JSON.parse((evt as MessageEvent).data) as PollSampleEvent;
+          if (sample.seq <= lastPollSeqRef.current) return;
+          lastPollSeqRef.current = sample.seq;
+          const table = tableByFc[sample.fc];
+          setLastLatencyMs(sample.latencyMs ?? null);
+          setLastError(null);
+          setPollCount((c) => c + 1);
+          applyReadValues(table, sample.fc, sample.address, sample.values, sample.timestamp || Date.now(), true);
+          appendLog([
+            {
+              requestId: sample.requestId,
+              timestamp: sample.timestamp,
+              direction: 'RX',
+              fc: sample.fc,
+              address: sample.address,
+              quantity: sample.quantity,
+              unitId: activeProfile.unitId,
+              hex: sample.rxHex,
+              summary: `${formatFunctionCodeLabel(sample.fc)} ← ${sample.values.length} vals${
+                sample.attempts > 1 ? ` (retry #${sample.attempts})` : ''
+              }`,
+              latencyMs: sample.latencyMs,
+            },
+            {
+              requestId: sample.requestId,
+              timestamp: sample.timestamp,
+              direction: 'TX',
+              fc: sample.fc,
+              address: sample.address,
+              quantity: sample.quantity,
+              unitId: activeProfile.unitId,
+              hex: sample.txHex,
+              summary: `${formatFunctionCodeLabel(sample.fc)} @${sample.address} (${sample.quantity})`,
+            },
+          ]);
+        } catch {
+          // Ignore malformed sample frame
+        }
+      });
+
+      es.addEventListener('poll_error', (evt) => {
+        try {
+          const errEvt = JSON.parse((evt as MessageEvent).data) as PollErrorEvent;
+          if (errEvt.seq <= lastPollSeqRef.current) return;
+          lastPollSeqRef.current = errEvt.seq;
+          setLastError(errEvt.error);
+          setLastLatencyMs(errEvt.latencyMs ?? null);
+          appendLog([
+            {
+              requestId: errEvt.requestId,
+              timestamp: errEvt.timestamp || Date.now(),
+              direction: 'ERR',
+              fc: errEvt.fc,
+              address: errEvt.address,
+              quantity: errEvt.quantity,
+              unitId: activeProfile.unitId,
+              hex: errEvt.rxHex || errEvt.txHex || '',
+              summary: `${formatFunctionCodeLabel(errEvt.fc)} @${errEvt.address}: ${errEvt.error}`,
+              latencyMs: errEvt.latencyMs,
+              isError: true,
+            },
+          ]);
+        } catch {
+          // Ignore malformed error frame
+        }
+      });
+
+      es.addEventListener('stopped', () => {
+        if (!cancelled) {
+          es.close();
+          if (eventSourceRef.current === es) eventSourceRef.current = null;
+        }
+      });
+    };
+
+    const startPolling = async () => {
+      const chunks = computeDesiredPollChunks();
+      lastChunksSigRef.current = JSON.stringify(chunks);
+      try {
+        const res = await fetchJson<PollStartResponse>(
+          '/api/modbus/poll/start',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              host: activeProfile.host,
+              port: activeProfile.port,
+              unitId: activeProfile.unitId,
+              timeoutMs: activeProfile.timeoutMs,
+              intervalMs: activeProfile.pollIntervalMs,
+              maxRetries: appSettings.maxReadRetries,
+              retryDelayMs: appSettings.retryDelayMs,
+              idleCloseMs: appSettings.idleCloseSec * 1000,
+              chunks,
+            }),
+          },
+          { retryOnGatewayHtml: true }
+        );
+        if (cancelled) {
+          if (res.sessionId) stopServerPolling(res.sessionId);
+          return;
+        }
+        if (!res.ok || !res.sessionId) {
+          showToast(res.error ?? 'Failed to start server-side polling', 'error');
+          setIsPolling(false);
+          return;
+        }
+        currentSessionId = res.sessionId;
+        activePollSessionRef.current = res.sessionId;
+        lastPollSeqRef.current = 0;
+        openStream(res.sessionId, 0);
+      } catch (err) {
+        if (!cancelled) {
+          showToast(err instanceof Error ? err.message : 'Unable to start server-side polling', 'error');
+          setIsPolling(false);
+        }
+      }
+    };
+
+    void startPolling();
+
+    // Ensure instant stream catch-up if OS sleep closed EventSource while minimized
+    const handleVisibility = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        !cancelled &&
+        currentSessionId &&
+        (!eventSourceRef.current || eventSourceRef.current.readyState === EventSource.CLOSED)
+      ) {
+        openStream(currentSessionId, lastPollSeqRef.current);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', handleVisibility);
+      stopServerPolling(currentSessionId);
+    };
+  }, [
+    activeProfile,
+    appSettings.idleCloseSec,
+    appSettings.maxReadRetries,
+    appSettings.retryDelayMs,
+    appendLog,
+    applyReadValues,
+    computeDesiredPollChunks,
+    connected,
+    isPolling,
+    showToast,
+    stopServerPolling,
+    view,
+  ]);
+
+  // Hot-update server-side poll chunks when user imports/adds/removes registers or tweaks scan bar
   useEffect(() => {
     if (!connected || !isPolling || view !== 'workspace') return;
-    const timer = window.setInterval(() => {
-      void pollAllTables(activeProfile, true);
-    }, activeProfile.pollIntervalMs);
-    return () => window.clearInterval(timer);
-  }, [activeProfile, connected, isPolling, pollAllTables, view]);
+    const timer = window.setTimeout(() => {
+      const sessionId = activePollSessionRef.current;
+      if (!sessionId) return;
+      const chunks = computeDesiredPollChunks();
+      const sig = JSON.stringify(chunks);
+      if (sig === lastChunksSigRef.current) return;
+      lastChunksSigRef.current = sig;
+      void fetch('/api/modbus/poll/chunks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId, chunks }),
+      }).catch(() => {
+        // Ignore transient update error; next change retries
+      });
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [registers, scanFc, scanAddress, scanQuantity, connected, isPolling, view, computeDesiredPollChunks]);
 
   const handleConnectFromLanding = (host: string, port: number, unitId: number, name?: string) => {
     const cleanHost = host.trim();

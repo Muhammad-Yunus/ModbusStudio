@@ -153,3 +153,60 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   defaultByteOrder: 'AB CD',
 };
 
+export interface PollChunk {
+  fc: 1 | 2 | 3 | 4;
+  address: number;
+  quantity: number;
+}
+
+export interface PollSampleEvent {
+  seq: number;
+  requestId: string;
+  fc: 1 | 2 | 3 | 4;
+  address: number;
+  quantity: number;
+  values: number[];
+  txHex: string;
+  rxHex: string;
+  latencyMs: number;
+  attempts: number;
+  timestamp: number;
+}
+
+export interface PollErrorEvent {
+  seq: number;
+  requestId: string;
+  fc: 1 | 2 | 3 | 4;
+  address: number;
+  quantity: number;
+  error: string;
+  txHex: string;
+  rxHex: string;
+  latencyMs: number;
+  timestamp: number;
+}
+
+export interface PollSnapshotEvent {
+  sessionId: string;
+  running: boolean;
+  seq: number;
+  intervalMs: number;
+  pollCount: number;
+  lastLatencyMs: number | null;
+  lastError: string | null;
+  lastPollAt: number | null;
+  buffers: Record<string, RegisterSample[]>;
+}
+
+export interface PollStartResponse {
+  ok: boolean;
+  sessionId?: string;
+  running?: boolean;
+  intervalMs?: number;
+  chunksCount?: number;
+  pollCount?: number;
+  seq?: number;
+  error?: string;
+}
+
+
